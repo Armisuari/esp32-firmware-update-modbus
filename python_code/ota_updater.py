@@ -2,6 +2,31 @@ from pymodbus.client import ModbusSerialClient
 import os
 import time
 import crcmod
+import logging
+import colorlog
+
+# Configure the logger
+logger = colorlog.getLogger()
+
+# Create a colored stream handler
+handler = colorlog.StreamHandler()
+
+# Set the formatter with colors
+handler.setFormatter(colorlog.ColoredFormatter(
+    '%(log_color)s%(levelname)s:%(name)s:%(message)s',
+    log_colors={
+        'DEBUG': 'cyan',
+        'INFO': 'green',
+        'WARNING': 'yellow',
+        'ERROR': 'red',
+        'CRITICAL': 'bold_red',
+    }
+))
+
+# Add the handler to the logger
+logger.addHandler(handler)
+logger.setLevel(logging.DEBUG)  # Set the lowest level to display
+
 
 def modbus_crc(data):
     crc = 0xFFFF
@@ -33,8 +58,7 @@ class OTAUpdater:
         self.client = ModbusSerialClient(
             framer='rtu',
             port='/dev/cu.usbmodem58A80421031',  # Verify this is correct
-            # baudrate=9600,
-            baudrate=4800,
+            baudrate=9600,
             stopbits=1,
             bytesize=8,
             parity='N',
@@ -64,26 +88,47 @@ class OTAUpdater:
     
     def wait_for_status(self, desired_status, timeout=15):
         start_time = time.time()
+        last_status = None
+        retry_count = 0
+        
         while time.time() - start_time < timeout:
-            response = self.client.read_holding_registers(
-                address=self.reg_map['status'],
-                count=1,
-                slave=self.slave_id
-            )
-            if response.isError():
-                print("Status read error")
-                return False
-            
-            current_status = response.registers[0]
-            if current_status == desired_status:
-                return True
+            try:
+                response = self.client.read_holding_registers(
+                    address=self.reg_map['status'],
+                    count=1,
+                    slave=self.slave_id
+                )
+                
+                if response.isError():
+                    retry_count += 1
+                    logging.warning(f"Status read error (attempt {retry_count})")
+                    time.sleep(0.2)  # Increased delay between retries
+                    continue
+                
+                current_status = response.registers[0]
+                
+                # Log status changes
+                if current_status != last_status:
+                    logging.debug(f"Status changed: {last_status} -> {current_status}")
+                    last_status = current_status
+                
+                if current_status == desired_status:
+                    return True
+                elif current_status == self.STATUS_ERROR:
+                    logging.error(f"Device reported error status")
+                    return False
+                    
+            except Exception as e:
+                logging.error(f"Status check exception: {e}")
+                
             time.sleep(0.1)
-        print("Status wait timeout")
+        
+        logging.error(f"Status wait timeout after {timeout}s. Last status: {last_status}")
         return False
     
     def verify_device_state(self):
         """Verify device is in a valid state before sending commands"""
-        print("Checking device state...")
+        logging.warning("Checking device state...")
         try:
             # Read all important registers
             status = self.client.read_holding_registers(
@@ -92,75 +137,86 @@ class OTAUpdater:
                 slave=self.slave_id
             )
             if status.isError():
-                print(f"Failed to read status register: {status}")
+                logging.error(f"Failed to read status register: {status}")
                 return False
             
-            print(f"Current device status: {status.registers[0]}")
+            logging.info(f"Current device status: {status.registers[0]}")
             return True
         except Exception as e:
-            print(f"Error checking device state: {e}")
+            logging.error(f"Error checking device state: {e}")
             return False
 
     def send_firmware(self, file_path):
         try:
             # First verify device state
             if not self.verify_device_state():
-                print("Device state verification failed")
+                logging.error("Device state verification failed")
                 return False
+
+            logging.debug(f"Device state verified, proceeding with firmware update")
 
             # Read firmware file
             if not os.path.exists(file_path):
-                print(f"File not found: {file_path}")
+                logging.error(f"File not found: {file_path}")
                 return False
 
             with open(file_path, 'rb') as f:
                 firmware = f.read()
 
-
             file_size = len(firmware)
+            logging.info(f"Firmware size: {file_size} bytes")
 
-
-            print(f"Firmware size: {file_size} bytes")
-
-            # Calculate size low and high bytes
-            size_low = file_size & 0xFF
-            size_high = (file_size >> 8) & 0xFF
+            # Calculate size bytes (32-bit representation)
+            size_low = file_size & 0xFFFF
+            size_high = (file_size >> 16) & 0xFFFF
 
             # With explicit checks:
-            print(f"DEBUG: Sending size - low={size_low}, high={size_high}")
-
-            # Calculate CRC16
-            # crc16 = crcmod.predefined.Crc('modbus')
-            # crc16.update(firmware)
-            # firmware_crc = crc16.crcValue
-            # print(f"Firmware CRC16: 0x{firmware_crc:04X}")
-
-            # Replace the Python CRC calculation with:
-            # crc16 = crcmod.mkCrcFun(0x18005, rev=True, initCrc=0xFFFF)
-            # firmware_crc = crc16(firmware)
+            logging.debug(f"Sending size - low={size_low}, high={size_high}")
             firmware_crc = modbus_crc(firmware)
-            print(f"DEBUG: Python CRC={firmware_crc:04X}")
+            logging.debug(f"Python CRC={firmware_crc:04X}")
 
             # Reset OTA state
-            print("Sending reset command...")
-            for retry in range(3):  # Add retries
-                result = self.client.write_register(
-                    address=self.reg_map['ctrl'],
-                    value=self.CMD_RESET,
-                    slave=self.slave_id
-                )
-                
-                if not result.isError():
-                    break
-                    
-                print(f"Reset attempt {retry + 1} failed: {result}")
-                if hasattr(result, 'exception_code'):
-                    print(f"Exception code: {result.exception_code}")
-                time.sleep(0.5)  # Wait before retry
+            logging.info("Sending reset command...")
+        
+    
+            # # Write register
+            # write_result = self.client.write_register(
+            #     address=test_address,
+            #     value=test_value,
+            #     slave=1  # Use 'slave' instead of 'unit'
+            # )
             
-            if result.isError():
-                print("All reset attempts failed")
-                return False
+            # result = self.client.write_register(
+            #     address=self.reg_map['ctrl'],
+            #     value=self.CMD_RESET,
+            #     slave=self.slave_id
+            # )
+            
+            for retry in range(1):  # Increased retries
+                try:
+                    result = self.client.write_register(
+                        address=self.reg_map['ctrl'],
+                        value=self.CMD_RESET,
+                        slave=self.slave_id
+                    )
+
+                    if not result.isError():
+                        break
+
+                    logging.warning(f"Reset attempt {retry + 1} failed: {result}")
+                    # if hasattr(result, 'exception_code'):
+                    #     logging.warning(f"Exception code: {result.exception_code}")
+                    # else:
+                    #     logging.warning(f"No exception code available in result")
+                    # time.sleep(0.5)  # Wait before retry
+
+                except Exception as e:
+                    logging.error(f"Exception during reset attempt {retry + 1}: {e}")
+                    time.sleep(0.5)
+
+            # if result.isError():
+            #     logging.error("All reset attempts failed")
+            #     return False
 
             # Wait longer after reset
             time.sleep(2)  # Increased from 1 second
@@ -173,14 +229,14 @@ class OTAUpdater:
             )
             
             if status.isError():
-                print(f"Failed to read status after reset: {status}")
+                logging.error(f"Failed to read status after reset: {status}")
                 return False
                 
             if status.registers[0] != self.STATUS_READY:
-                print(f"Unexpected status after reset: {status.registers[0]}")
+                logging.error(f"Unexpected status after reset: {status.registers[0]}")
                 return False
 
-            print("Device reset successful")
+            logging.info(f"Device reset successful")
             
             # Send file size
             self.client.write_registers(
@@ -205,26 +261,27 @@ class OTAUpdater:
                 slave=self.slave_id  # Change from unit to slave
             )
             if not self.wait_for_status(1):  # Wait for RECEIVING status
+                logging.error("Failed to enter RECEIVING status")
                 return False
 
             # Send firmware in 32-byte chunks
-            chunk_size = 32
+            chunk_size = 64  # 32 bytes
             total_chunks = (file_size + chunk_size - 1) // chunk_size
 
             for i in range(total_chunks):
-                start = i * chunk_size
-                end = min(start + chunk_size, file_size)
-                chunk = firmware[start:end]
+                start = i * chunk_size # Calculate start index
+                end = min(start + chunk_size, file_size) # Calculate end index
+                chunk = firmware[start:end] # Extract chunk from firmware
 
                 # Pad last chunk if needed
                 if len(chunk) < chunk_size:
-                    chunk += b'\xFF' * (chunk_size - len(chunk))
+                    chunk += b'\xFF' * (chunk_size - len(chunk)) # Pad with 0xFF
 
                 # Prepare 16-bit register values
                 reg_values = []
                 for j in range(0, chunk_size, 2):
-                    word = (chunk[j] << 8) | chunk[j+1]
-                    reg_values.append(word)
+                    word = (chunk[j] << 8) | chunk[j+1] # Combine two bytes into one 16-bit word
+                    reg_values.append(word) # Append to register values
 
                 # Write data registers
                 self.client.write_registers(
@@ -242,13 +299,30 @@ class OTAUpdater:
 
                 # Wait for RECEIVING status
                 if not self.wait_for_status(1):
-                    print(f"Write failed at chunk {i+1}/{total_chunks}")
+                    logging.error(
+                        f"Write failed at chunk {i+1}/{total_chunks}\n"
+                        f"Byte range: {i*chunk_size:,} - {min((i+1)*chunk_size, file_size):,}\n"
+                        f"Chunk size: {len(chunk)} bytes"
+                    )
+                    
+                    # Try to read error details
+                    try:
+                        status = self.client.read_holding_registers(
+                            address=self.reg_map['status'],
+                            count=1,
+                            slave=self.slave_id
+                        )
+                        if not status.isError():
+                            logging.error(f"Device status: {status.registers[0]}")
+                    except:
+                        pass
+                    
                     return False
 
                 # Progress indicator
                 if (i+1) % 10 == 0 or (i+1) == total_chunks:
-                    print(f"Sent {i+1}/{total_chunks} chunks")
-                    print(f"Chunk {i}: {reg_values}")
+                    logging.info(f"Sent {i+1}/{total_chunks} chunks")
+                    logging.info(f"Chunk {i}: {reg_values}")
 
             # Finalize OTA
             self.client.write_register(
@@ -258,18 +332,18 @@ class OTAUpdater:
             )
 
             # In send_firmware():
-            print(f"First chunk: {firmware[:32].hex()}")
-            print(f"Last chunk: {firmware[-32:].hex()}")
+            logging.info(f"First chunk: {firmware[:32].hex()}")
+            logging.info(f"Last chunk: {firmware[-32:].hex()}")
 
             if self.wait_for_status(3):  # Wait for SUCCESS status
-                print("OTA update successful!")
+                logging.info("OTA update successful!")
                 return True
             else:
-                print("OTA finalization failed")
+                logging.error("OTA finalization failed")
                 return False
             
         except Exception as e:
-            print(f"Error cuy: {str(e)}")
+            logging.error(f"Error cuy: {str(e)}")
             return False
 
 if __name__ == '__main__':
@@ -283,14 +357,14 @@ if __name__ == '__main__':
     
     updater = OTAUpdater(args.port)
     if not updater.connect():
-        print("Failed to connect to Modbus device")
+        logging.error(f"Failed to connect to Modbus device")
         exit(1)
     
     try:
         success = updater.send_firmware(args.firmware)
-        # if success:
-        #     print("Update successful! Device will run new firmware on next reboot")
-        # else:
-        #     print("Update failed")
+        if success:
+            logging.info(f"Update successful! Device will run new firmware on next reboot")
+        else:
+            logging.error(f"Update failed")
     finally:
         updater.disconnect()
