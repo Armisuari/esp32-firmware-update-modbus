@@ -1,4 +1,4 @@
-#define BASIC
+// #define BASIC
 
 #ifdef BASIC
 #include <Arduino.h>
@@ -29,6 +29,10 @@ void setup()
 void loop()
 {
   mb.task();
+
+  uint16_t regValue = mb.Hreg(0);
+  Serial.printf("Register 0 value: %d\n", regValue);
+
   delay(10);
 }
 
@@ -94,8 +98,7 @@ uint16_t _crc16_update(uint16_t crc, uint8_t a);
 void setup()
 {
   Serial.begin(115200);
-  // Serial2.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
-  Serial2.begin(4800, SERIAL_8N1, RX_PIN, TX_PIN);
+  Serial2.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
   mb.begin(&Serial2, DE_PIN); // Omit DE_PIN if your adapter handles direction automatically
   mb.slave(SLAVE_ID);
 
@@ -114,23 +117,25 @@ void setup()
   }
 
   // Set up OTA control callback
-  mb.onSetHreg(OTA_CTRL_REG, [](TRegister *reg, uint16_t val) -> bool
-               {
-        switch(val) {
-            case OTA_CMD_START:
-                startOTA();
-                break;
-            case OTA_CMD_WRITE:
-                writeOTAData();
-                break;
-            case OTA_CMD_FINALIZE:
-                finalizeOTA();
-                break;
-            case OTA_CMD_RESET:
-                resetOTA();
-                break;
-        }
-        return true; });
+  mb.onSetHreg(OTA_CTRL_REG, [](TRegister *reg, uint16_t val) -> bool {
+    switch (val) {
+      case OTA_CMD_START:
+        startOTA();
+        break;
+      case OTA_CMD_WRITE:
+        writeOTAData();
+        break;
+      case OTA_CMD_FINALIZE:
+        finalizeOTA();
+        break;
+      case OTA_CMD_RESET:
+        resetOTA();
+        break;
+      default:
+        return false;
+    }
+    return true;
+  });
 
   Serial.println("Modbus OTA Ready");
 }
@@ -138,6 +143,10 @@ void setup()
 void loop()
 {
   mb.task();
+
+  // uint16_t regValue = mb.Hreg(OTA_CTRL_REG);
+  // Serial.printf("Register 0 value: %d\n", regValue);
+
   delay(10);
 }
 
@@ -163,14 +172,19 @@ void startOTA()
 
   // Get firmware size
   uint32_t size = (mb.Hreg(OTA_SIZE_HIGH_REG) << 16 | mb.Hreg(OTA_SIZE_LOW_REG));
+
+  // print high and low size registers values
+  Serial.printf("DEBUG: Size registers: low=%d, high=%d\n",
+                mb.Hreg(OTA_SIZE_LOW_REG), mb.Hreg(OTA_SIZE_HIGH_REG));
+
   Serial.printf("Received size: %u bytes\n", size);
 
-  if (size == 0 || size > 0x100000)
-  { // 1MB max
-    Serial.println("Invalid firmware size");
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    return;
-  }
+  // if (size == 0 || size > 0x100000)
+  // { // 1MB max
+  //   Serial.println("Invalid firmware size");
+  //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
+  //   return;
+  // }
 
   // // Initialize OTA update
   // if (!Update.begin(otaTotalSize))
@@ -180,6 +194,8 @@ void startOTA()
   //   return;
   // }
 
+  Update.setCryptMode(false);
+
   // Initialize Update
   if (!Update.begin(size))
   {
@@ -187,6 +203,7 @@ void startOTA()
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
     return;
   }
+
 
   // otaReceived = 0;
   // currentCrc = 0;
@@ -220,9 +237,8 @@ void writeOTAData()
 
   // Write to OTA
   size_t written = Update.write(buffer, sizeof(buffer));
-  if (written != sizeof(buffer))
-  {
-    Serial.println("Write failed");
+  if (written != sizeof(buffer)) {
+    Serial.printf("Write failed: expected %d bytes, wrote %d bytes\n", sizeof(buffer), written);
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
     return;
   }
