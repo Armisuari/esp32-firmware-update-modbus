@@ -177,21 +177,6 @@ class OTAUpdater:
 
             # Reset OTA state
             logging.info("Sending reset command...")
-        
-    
-            # # Write register
-            # write_result = self.client.write_register(
-            #     address=test_address,
-            #     value=test_value,
-            #     slave=1  # Use 'slave' instead of 'unit'
-            # )
-            
-            # result = self.client.write_register(
-            #     address=self.reg_map['ctrl'],
-            #     value=self.CMD_RESET,
-            #     slave=self.slave_id
-            # )
-            
             for retry in range(1):  # Increased retries
                 try:
                     result = self.client.write_register(
@@ -213,10 +198,6 @@ class OTAUpdater:
                 except Exception as e:
                     logging.error(f"Exception during reset attempt {retry + 1}: {e}")
                     time.sleep(0.5)
-
-            # if result.isError():
-            #     logging.error("All reset attempts failed")
-            #     return False
 
             # Wait longer after reset
             time.sleep(2)  # Increased from 1 second
@@ -266,10 +247,9 @@ class OTAUpdater:
                 logging.error("Failed to enter RECEIVING status")
                 return False
 
-            # Send firmware in 32-byte chunks
-            chunk_size = 64  # 32 bytes
+            chunk_size = 128  # Keep this size
             total_chunks = (file_size + chunk_size - 1) // chunk_size
-
+            
             for i in range(total_chunks):
                 start = i * chunk_size
                 end = min(start + chunk_size, file_size)
@@ -280,16 +260,17 @@ class OTAUpdater:
 
                 # Pad last chunk if needed
                 if len(chunk) < chunk_size:
-                    chunk += b'\xFF' * (chunk_size - len(chunk)) # Pad with 0xFF
+                    chunk = chunk + b'\xFF' * (chunk_size - len(chunk))
 
                 # Prepare 16-bit register values
                 reg_values = []
-                for j in range(0, chunk_size, 2):
-                    word = (chunk[j] << 8) | chunk[j+1] # Combine two bytes into one 16-bit word
-                    reg_values.append(word) # Append to register values
+                for j in range(0, len(chunk), 2):
+                    high_byte = chunk[j] & 0xFF
+                    low_byte = chunk[j+1] & 0xFF if j+1 < len(chunk) else 0xFF
+                    word = (high_byte << 8) | low_byte
+                    reg_values.append(word)
 
-                # Write data registers
-                self.client.write_registers(
+                result = self.client.write_registers(
                     address=self.reg_map['data_start'],
                     values=reg_values,
                     slave=self.slave_id  # Change from unit to slave
