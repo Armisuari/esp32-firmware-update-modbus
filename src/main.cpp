@@ -95,6 +95,18 @@ void finalizeOTA();
 void resetOTA();
 uint16_t _crc16_update(uint16_t crc, uint8_t a);
 
+// Add these debug functions
+void print_memory_stats(const char* tag) {
+  size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+  size_t min_heap = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
+  size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  
+  ESP_LOGI(tag, "Memory Stats:");
+  ESP_LOGI(tag, "Free Heap: %d bytes", free_heap);
+  ESP_LOGI(tag, "Min Free Heap: %d bytes", min_heap);
+  ESP_LOGI(tag, "Largest Block: %d bytes", largest_block);
+}
+
 void setup()
 {
   Serial.begin(115200);
@@ -171,20 +183,20 @@ void startOTA()
   // }
 
   // Get firmware size
-  uint32_t size = (mb.Hreg(OTA_SIZE_HIGH_REG) << 16 | mb.Hreg(OTA_SIZE_LOW_REG));
+  uint32_t otaTotalSize = (mb.Hreg(OTA_SIZE_HIGH_REG) << 16 | mb.Hreg(OTA_SIZE_LOW_REG));
 
   // print high and low size registers values
   Serial.printf("DEBUG: Size registers: low=%d, high=%d\n",
                 mb.Hreg(OTA_SIZE_LOW_REG), mb.Hreg(OTA_SIZE_HIGH_REG));
 
-  Serial.printf("Received size: %u bytes\n", size);
+  Serial.printf("Received size: %u bytes\n", otaTotalSize);
 
-  // if (size == 0 || size > 0x100000)
-  // { // 1MB max
-  //   Serial.println("Invalid firmware size");
-  //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-  //   return;
-  // }
+  if (otaTotalSize == 0)
+  {
+    Serial.println("Invalid firmware size");
+    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
+    return;
+  }
 
   // // Initialize OTA update
   // if (!Update.begin(otaTotalSize))
@@ -197,7 +209,7 @@ void startOTA()
   Update.setCryptMode(false);
 
   // Initialize Update
-  if (!Update.begin(size))
+  if (!Update.begin(otaTotalSize))
   {
     Serial.printf("OTA begin failed: %s\n", Update.errorString());
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
@@ -214,6 +226,9 @@ void startOTA()
   currentCrc = 0xFFFF;
   mb.Hreg(OTA_STATUS_REG, OTA_STAT_RECEIVING);
   Serial.println("OTA ready for data");
+
+  // Print memory stats
+  print_memory_stats("OTA_PRE");
 }
 
 void writeOTAData()
@@ -228,6 +243,14 @@ void writeOTAData()
 
   // Read 32 bytes from data registers
   uint8_t buffer[32];
+  size_t bytesToWrite = sizeof(buffer); //  // Default to 32 bytes
+  
+  // Check remaining size
+  size_t remaining = otaTotalSize - otaReceived;
+  if (remaining < bytesToWrite) {
+    bytesToWrite = remaining;
+  }
+
   for (int i = 0; i < 16; i++)
   {
     uint16_t regVal = mb.Hreg(OTA_DATA_START + i);
@@ -235,16 +258,18 @@ void writeOTAData()
     buffer[i * 2 + 1] = regVal & 0xFF;
   }
 
+  print_memory_stats("OTA_WRITE");
+
   // Write to OTA
-  size_t written = Update.write(buffer, sizeof(buffer));
-  if (written != sizeof(buffer)) {
-    Serial.printf("Write failed: expected %d bytes, wrote %d bytes\n", sizeof(buffer), written);
+  size_t written = Update.write(buffer, bytesToWrite);
+  if (written != bytesToWrite) {
+    Serial.printf("Write failed: expected %d bytes, wrote %d bytes\n", bytesToWrite, written);
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
     return;
   }
 
   // Update CRC and received count
-  for (int i = 0; i < sizeof(buffer); i++)
+  for (size_t i = 0; i < written; i++)
   {
     currentCrc = _crc16_update(currentCrc, buffer[i]);
   }
