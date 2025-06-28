@@ -75,10 +75,10 @@ class OTAUpdater:
             'data_start': 10
         }
         
-        # if not self.client.connect():
-        #     print("Failed to connect to Modbus device")
-        #     print("Available ports:", serial.tools.list_ports.comports())
-        #     exit(1)
+        if not self.client.connect():
+            logging.error("Failed to connect to Modbus device")
+            logging.error("Available ports:", serial.tools.list_ports.comports())
+            exit(1)
         
     def connect(self):
         return self.client.connect()
@@ -260,6 +260,8 @@ class OTAUpdater:
                 value=self.CMD_START,  # Start command
                 slave=self.slave_id  # Change from unit to slave
             )
+            
+            logging.debug("Sent start command for OTA update")
             if not self.wait_for_status(1):  # Wait for RECEIVING status
                 logging.error("Failed to enter RECEIVING status")
                 return False
@@ -269,9 +271,12 @@ class OTAUpdater:
             total_chunks = (file_size + chunk_size - 1) // chunk_size
 
             for i in range(total_chunks):
-                start = i * chunk_size # Calculate start index
-                end = min(start + chunk_size, file_size) # Calculate end index
-                chunk = firmware[start:end] # Extract chunk from firmware
+                start = i * chunk_size
+                end = min(start + chunk_size, file_size)
+                chunk = firmware[start:end]
+                
+                # Add debug logging for chunk details
+                logging.debug(f"Processing chunk {i+1}/{total_chunks} (bytes {start}-{end})")
 
                 # Pad last chunk if needed
                 if len(chunk) < chunk_size:
@@ -325,6 +330,7 @@ class OTAUpdater:
                     logging.info(f"Chunk {i}: {reg_values}")
 
             # Finalize OTA
+            logging.info("Sending finalize command...")
             self.client.write_register(
                 address=self.reg_map['ctrl'],
                 value=self.CMD_FINALIZE,  # Finalize command
@@ -335,6 +341,7 @@ class OTAUpdater:
             logging.info(f"First chunk: {firmware[:32].hex()}")
             logging.info(f"Last chunk: {firmware[-32:].hex()}")
 
+            logging.debug("Sent finalize command for OTA update")
             if self.wait_for_status(3):  # Wait for SUCCESS status
                 logging.info("OTA update successful!")
                 return True
