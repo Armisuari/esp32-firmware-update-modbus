@@ -28,14 +28,14 @@ logger.addHandler(handler)
 logger.setLevel(logging.DEBUG)  # Set the lowest level to display
 
 
+# Python CRC function replacement
 def modbus_crc(data):
     crc = 0xFFFF
     for byte in data:
         crc ^= byte
         for _ in range(8):
             if crc & 0x0001:
-                crc >>= 1
-                crc ^= 0xA001
+                crc = (crc >> 1) ^ 0xA001
             else:
                 crc >>= 1
     return crc
@@ -146,7 +146,7 @@ class OTAUpdater:
             logging.error(f"Error checking device state: {e}")
             return False
 
-    def send_firmware(self, file_path, chunk_size_=128):
+    def send_firmware(self, file_path, chunk_size_=32):
         """Send firmware file to the device"""
         try:
             # First verify device state
@@ -276,6 +276,9 @@ class OTAUpdater:
                     values=reg_values,
                     slave=self.slave_id
                 )
+                
+                # Add this delay after writing registers
+                time.sleep(0.05)  # Critical for ESP32 to process
 
                 # Add status verification after writing registers
                 status = self.client.read_holding_registers(
@@ -294,6 +297,8 @@ class OTAUpdater:
                     value=self.CMD_WRITE,
                     slave=self.slave_id
                 )
+                
+                time.sleep(0.05)  # Additional small delay
 
                 # Add immediate status check after write command
                 status = self.client.read_holding_registers(
@@ -313,6 +318,9 @@ class OTAUpdater:
                 if (i+1) % 10 == 0:
                     logging.info(f"Progress: {((i+1)/total_chunks)*100:.1f}% ({i+1}/{total_chunks})")
             
+            # Add in Python before finalize
+            logging.debug(f"Final CRC: {firmware_crc:04X}")
+            
             # Finalize OTA
             logging.info("Sending finalize command...")
             self.client.write_register(
@@ -325,6 +333,9 @@ class OTAUpdater:
             logging.info(f"First chunk: {firmware[:32].hex()}")
             logging.info(f"Last chunk: {firmware[-32:].hex()}")
 
+            # Add in Python after finalize
+            logging.info(f"4096-4128 bytes: {firmware[4096:4128].hex()}")
+            
             logging.debug("Sent finalize command for OTA update")
             if self.wait_for_status(3):  # Wait for SUCCESS status
                 logging.info("OTA update successful!")
@@ -332,6 +343,7 @@ class OTAUpdater:
             else:
                 logging.error("OTA finalization failed")
                 return False
+            
             
         except Exception as e:
             logging.error(f"Error cuy: {str(e)}")
@@ -352,7 +364,7 @@ if __name__ == '__main__':
         exit(1)
     
     try:
-        success = updater.send_firmware(args.firmware, chunk_size_=128)
+        success = updater.send_firmware(args.firmware, chunk_size_=32)
         if success:
             logging.info(f"Update successful! Device will run new firmware on next reboot")
         else:
