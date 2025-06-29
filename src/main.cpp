@@ -110,7 +110,7 @@ void print_memory_stats(const char* tag) {
 void setup()
 {
   Serial.begin(115200);
-  Serial2.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
+  Serial2.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
   mb.begin(&Serial2, DE_PIN); // Omit DE_PIN if your adapter handles direction automatically
   mb.slave(SLAVE_ID);
 
@@ -122,10 +122,10 @@ void setup()
   mb.addHreg(OTA_CRC_LOW_REG, 0);
   mb.addHreg(OTA_CRC_HIGH_REG, 0);
 
-  // Add data registers (32 bytes = 16 registers)
-  for (int i = 0; i < 16; i++)
+  // Add 32 registers instead of 16
+  for (int i = 0; i < 32; i++)  // Changed from 16 to 32
   {
-    mb.addHreg(OTA_DATA_START + i, 0);
+      mb.addHreg(OTA_DATA_START + i, 0);
   }
 
   // Set up OTA control callback
@@ -216,6 +216,9 @@ void startOTA()
   print_memory_stats("OTA_PRE");
 }
 
+// Increase buffer size to 128 bytes
+#define BUFFER_SIZE 64  // Was 32
+
 void writeOTAData()
 {
   if (mb.Hreg(OTA_STATUS_REG) != OTA_STAT_RECEIVING)
@@ -227,7 +230,7 @@ void writeOTAData()
   mb.Hreg(OTA_STATUS_REG, OTA_STAT_WRITING);
 
   // Read 32 bytes from data registers
-  uint8_t buffer[32];
+  uint8_t buffer[BUFFER_SIZE]; // Increased buffer size to 128 bytes
   size_t bytesToWrite = sizeof(buffer); //  // Default to 32 bytes
   
   // Add this before Update.write()
@@ -254,11 +257,11 @@ void writeOTAData()
     bytesToWrite = remaining;
   }
 
-  for (int i = 0; i < 16; i++)
+  for (int i = 0; i < 32; i++)  // Changed from 16 to 32
   {
-    uint16_t regVal = mb.Hreg(OTA_DATA_START + i);
-    buffer[i * 2] = regVal >> 8;
-    buffer[i * 2 + 1] = regVal & 0xFF;
+      uint16_t regVal = mb.Hreg(OTA_DATA_START + i);
+      buffer[i * 2] = regVal >> 8;
+      buffer[i * 2 + 1] = regVal & 0xFF;
   }
 
   print_memory_stats("OTA_WRITE");
