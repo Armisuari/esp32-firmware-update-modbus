@@ -229,13 +229,6 @@ void writeOTAData()
   // Read 32 bytes from data registers
   uint8_t buffer[32];
   size_t bytesToWrite = sizeof(buffer); //  // Default to 32 bytes
-
-  // Add this before Update.begin()
-  Serial.println("First 32 bytes of expected firmware:");
-  for(int i = 0; i < 32; i++) {
-      Serial.printf("%02X ", buffer[i]);
-      if((i + 1) % 16 == 0) Serial.println();
-  }
   
   // Add this before Update.write()
   if (otaReceived == 0)
@@ -275,31 +268,32 @@ void writeOTAData()
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
     return;
   }
-  
-  // Write to OTA
-  // Serial.printf("Writing at offset: %d\n", Update.size());
-  // size_t written = Update.write(buffer, bytesToWrite);
-  // if (written != bytesToWrite) {
-  //   Serial.printf("Write failed: %s\n", Update.errorString());
-  //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-  //   return;
-  // }
 
   // Modify the write operation to include verification
   Serial.printf("Writing at offset: %d (0x%X)\n", otaReceived, otaReceived);
   size_t written = Update.write(buffer, bytesToWrite);
-  if (written != bytesToWrite) {
-      Serial.printf("Write failed at offset %d: %s (error %d)\n", 
-          otaReceived, Update.errorString(), Update.getError());
-      mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-      return;
+
+  // MOVE CRC UPDATE TO CORRECT POSITION
+  // Update CRC and received count - MOVED AFTER SUCCESSFUL WRITE
+  if (written > 0) {
+    for (size_t i = 0; i < written; i++) {
+        currentCrc = _crc16_update(currentCrc, buffer[i]);
+    }
+    otaReceived += written;
   }
 
-  // Update CRC and received count
-  for (size_t i = 0; i < written; i++) {
-    currentCrc = _crc16_update(currentCrc, buffer[i]); // there is something concerning here, but it is not clear
+  // ENHANCED ERROR REPORTING
+  if (written != bytesToWrite) {
+    Serial.printf("Write failed at offset %d: %s (error %d)\n", otaReceived, Update.errorString(), Update.getError());
+    Serial.printf("Expected: %d, Written: %d\n", bytesToWrite, written);
+    Serial.printf("Buffer content: ");
+    for(int i = 0; i < bytesToWrite; i++) {
+        Serial.printf("%02X ", buffer[i]);
+    }
+    Serial.println();
+    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
+    return;
   }
-  otaReceived += written;
 
   Serial.printf("Successfully wrote %d bytes (Total: %d/%d)\n", written, otaReceived, otaTotalSize);
   mb.Hreg(OTA_STATUS_REG, OTA_STAT_RECEIVING);
@@ -350,16 +344,14 @@ void resetOTA()
   Serial.println("OTA reset");
 }
 
-// CRC16 implementation for checksum verification
-uint16_t _crc16_update(uint16_t crc, uint8_t a)
-{
+// ESP32 CRC function (already correct - verify match)
+uint16_t _crc16_update(uint16_t crc, uint8_t a) {
   crc ^= a;
-  for (int i = 0; i < 8; ++i)
-  {
-    if (crc & 1)
-      crc = (crc >> 1) ^ 0xA001;
-    else
-      crc = (crc >> 1);
+  for (int i = 0; i < 8; ++i) {
+      if (crc & 1)
+          crc = (crc >> 1) ^ 0xA001;
+      else
+          crc = (crc >> 1);
   }
   return crc;
 }
