@@ -58,11 +58,11 @@ class OTAUpdater:
         self.client = ModbusSerialClient(
             framer='rtu',
             port='/dev/cu.usbmodem58A80421031',  # Verify this is correct
-            baudrate=9600,
+            baudrate=115200,
             stopbits=1,
             bytesize=8,
             parity='N',
-            timeout=2  # Increased timeout
+            timeout=3  # Increased timeout
         )
         self.slave_id = slave_id
         self.reg_map = {
@@ -146,7 +146,7 @@ class OTAUpdater:
             logging.error(f"Error checking device state: {e}")
             return False
 
-    def send_firmware(self, file_path, chunk_size_=32):
+    def send_firmware(self, file_path, chunk_size_=64):
         """Send firmware file to the device"""
         try:
             # First verify device state
@@ -263,7 +263,7 @@ class OTAUpdater:
                 if len(chunk) < chunk_size:
                     chunk = chunk + b'\xFF' * (chunk_size - len(chunk))
 
-                # Prepare 16-bit register values
+                # Prepare 16-bit register values (32 registers for 64 bytes)
                 reg_values = []
                 for j in range(0, len(chunk), 2):
                     high_byte = chunk[j] & 0xFF
@@ -271,10 +271,12 @@ class OTAUpdater:
                     word = (high_byte << 8) | low_byte
                     reg_values.append(word)
 
+                # Write 32 registers instead of 16
                 result = self.client.write_registers(
                     address=self.reg_map['data_start'],
                     values=reg_values,
-                    slave=self.slave_id
+                    slave=self.slave_id,
+                    # count=32  # Explicitly specify 32 registers
                 )
                 
                 # Add this delay after writing registers
@@ -364,7 +366,7 @@ if __name__ == '__main__':
         exit(1)
     
     try:
-        success = updater.send_firmware(args.firmware, chunk_size_=32)
+        success = updater.send_firmware(args.firmware, chunk_size_=64)
         if success:
             logging.info(f"Update successful! Device will run new firmware on next reboot")
         else:
