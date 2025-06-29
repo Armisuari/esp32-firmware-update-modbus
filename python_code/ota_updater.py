@@ -146,7 +146,8 @@ class OTAUpdater:
             logging.error(f"Error checking device state: {e}")
             return False
 
-    def send_firmware(self, file_path):
+    def send_firmware(self, file_path, chunk_size_=128):
+        """Send firmware file to the device"""
         try:
             # First verify device state
             if not self.verify_device_state():
@@ -247,7 +248,7 @@ class OTAUpdater:
                 logging.error("Failed to enter RECEIVING status")
                 return False
 
-            chunk_size = 128  # Keep this size
+            chunk_size = chunk_size_
             total_chunks = (file_size + chunk_size - 1) // chunk_size
             
             for i in range(total_chunks):
@@ -273,43 +274,45 @@ class OTAUpdater:
                 result = self.client.write_registers(
                     address=self.reg_map['data_start'],
                     values=reg_values,
-                    slave=self.slave_id  # Change from unit to slave
+                    slave=self.slave_id
                 )
+
+                # Add status verification after writing registers
+                status = self.client.read_holding_registers(
+                    address=self.reg_map['status'],
+                    count=1,
+                    slave=self.slave_id
+                )
+                if not status.isError() and status.registers[0] == self.STATUS_ERROR:
+                    logging.error(f"Device entered error state after writing registers")
+                    logging.error(f"Chunk {i+1}/{total_chunks}, bytes {start}-{end}")
+                    return False
 
                 # Trigger write command
                 self.client.write_register(
                     address=self.reg_map['ctrl'],
-                    value=self.CMD_WRITE,  # Write command
-                    slave=self.slave_id  # Change from unit to slave
+                    value=self.CMD_WRITE,
+                    slave=self.slave_id
                 )
 
-                # Wait for RECEIVING status
-                if not self.wait_for_status(1):
-                    logging.error(
-                        f"Write failed at chunk {i+1}/{total_chunks}\n"
-                        f"Byte range: {i*chunk_size:,} - {min((i+1)*chunk_size, file_size):,}\n"
-                        f"Chunk size: {len(chunk)} bytes"
-                    )
-                    
-                    # Try to read error details
-                    try:
-                        status = self.client.read_holding_registers(
-                            address=self.reg_map['status'],
-                            count=1,
-                            slave=self.slave_id
-                        )
-                        if not status.isError():
-                            logging.error(f"Device status: {status.registers[0]}")
-                    except:
-                        pass
-                    
+                # Add immediate status check after write command
+                status = self.client.read_holding_registers(
+                    address=self.reg_map['status'],
+                    count=1,
+                    slave=self.slave_id
+                )
+                if not status.isError() and status.registers[0] == self.STATUS_ERROR:
+                    logging.error(f"Device entered error state after write command")
+                    logging.error(f"Chunk {i+1}/{total_chunks}, bytes {start}-{end}")
                     return False
 
-                # Progress indicator
-                if (i+1) % 10 == 0 or (i+1) == total_chunks:
-                    logging.info(f"Sent {i+1}/{total_chunks} chunks")
-                    logging.info(f"Chunk {i}: {reg_values}")
+                # Add small delay between chunks
+                time.sleep(0.1)  # 50ms delay
 
+                # Progress logging
+                if (i+1) % 10 == 0:
+                    logging.info(f"Progress: {((i+1)/total_chunks)*100:.1f}% ({i+1}/{total_chunks})")
+            
             # Finalize OTA
             logging.info("Sending finalize command...")
             self.client.write_register(
@@ -349,7 +352,7 @@ if __name__ == '__main__':
         exit(1)
     
     try:
-        success = updater.send_firmware(args.firmware)
+        success = updater.send_firmware(args.firmware, chunk_size_=128)
         if success:
             logging.info(f"Update successful! Device will run new firmware on next reboot")
         else:
