@@ -170,20 +170,8 @@ void startOTA()
     return;
   }
 
-  // // Get firmware size from registers
-  // uint16_t sizeLow = mb.Hreg(OTA_SIZE_LOW_REG);
-  // uint16_t sizeHigh = mb.Hreg(OTA_SIZE_HIGH_REG);
-  // otaTotalSize = (sizeHigh << 16) | sizeLow;
-
-  // if (otaTotalSize == 0)
-  // {
-  //   Serial.println("Invalid firmware size");
-  //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-  //   return;
-  // }
-
   // Get firmware size
-  uint32_t otaTotalSize = (mb.Hreg(OTA_SIZE_HIGH_REG) << 16 | mb.Hreg(OTA_SIZE_LOW_REG));
+  otaTotalSize = (mb.Hreg(OTA_SIZE_HIGH_REG) << 16 | mb.Hreg(OTA_SIZE_LOW_REG));
 
   // print high and low size registers values
   Serial.printf("DEBUG: Size registers: low=%d, high=%d\n",
@@ -198,24 +186,21 @@ void startOTA()
     return;
   }
 
-  // // Initialize OTA update
-  // if (!Update.begin(otaTotalSize))
-  // {
-  //   Serial.println("OTA init failed");
+  Update.setCryptMode(false);
+
+  // // Initialize Update
+  // if (!Update.begin(otaTotalSize, U_FLASH)) {
+  //   Serial.printf("OTA begin failed: %s\n", Update.errorString());
   //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
   //   return;
   // }
 
-  Update.setCryptMode(false);
-
-  // Initialize Update
-  if (!Update.begin(otaTotalSize))
-  {
-    Serial.printf("OTA begin failed: %s\n", Update.errorString());
+  // Modify Update.begin to include partition verification
+  if (!Update.begin(otaTotalSize, U_FLASH)) {
+    Serial.printf("OTA begin failed: %s (error %d)\n", Update.errorString(), Update.getError());
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
     return;
   }
-
 
   // otaReceived = 0;
   // currentCrc = 0;
@@ -244,9 +229,34 @@ void writeOTAData()
   // Read 32 bytes from data registers
   uint8_t buffer[32];
   size_t bytesToWrite = sizeof(buffer); //  // Default to 32 bytes
+
+  // Add this before Update.begin()
+  Serial.println("First 32 bytes of expected firmware:");
+  for(int i = 0; i < 32; i++) {
+      Serial.printf("%02X ", buffer[i]);
+      if((i + 1) % 16 == 0) Serial.println();
+  }
   
+  // Add this before Update.write()
+  if (otaReceived == 0)
+  {
+    Serial.println("First chunk header:");
+    for(int i = 0; i < 32; i++)
+    {
+      Serial.printf("%02X ", buffer[i]);
+      if((i + 1) % 16 == 0) Serial.println();
+    }
+    // if (buffer[0] != 0xE9) {
+    //   Serial.println("Invalid firmware header");
+    //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
+    //   return;
+    // }
+  }
+
   // Check remaining size
   size_t remaining = otaTotalSize - otaReceived;
+  // size_t remaining = 0 - otaReceived;
+  Serial.printf("DEBUG: Remaining size: %d bytes\n", remaining);
   if (remaining < bytesToWrite) {
     bytesToWrite = remaining;
   }
@@ -260,21 +270,38 @@ void writeOTAData()
 
   print_memory_stats("OTA_WRITE");
 
-  // Write to OTA
-  size_t written = Update.write(buffer, bytesToWrite);
-  if (written != bytesToWrite) {
-    Serial.printf("Write failed: expected %d bytes, wrote %d bytes\n", bytesToWrite, written);
+  if (Update.hasError()) {
+    Serial.printf("Update error before writing: %s\n", Update.errorString());
     mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
     return;
   }
+  
+  // Write to OTA
+  // Serial.printf("Writing at offset: %d\n", Update.size());
+  // size_t written = Update.write(buffer, bytesToWrite);
+  // if (written != bytesToWrite) {
+  //   Serial.printf("Write failed: %s\n", Update.errorString());
+  //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
+  //   return;
+  // }
+
+  // Modify the write operation to include verification
+  Serial.printf("Writing at offset: %d (0x%X)\n", otaReceived, otaReceived);
+  size_t written = Update.write(buffer, bytesToWrite);
+  if (written != bytesToWrite) {
+      Serial.printf("Write failed at offset %d: %s (error %d)\n", 
+          otaReceived, Update.errorString(), Update.getError());
+      mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
+      return;
+  }
 
   // Update CRC and received count
-  for (size_t i = 0; i < written; i++)
-  {
-    currentCrc = _crc16_update(currentCrc, buffer[i]);
+  for (size_t i = 0; i < written; i++) {
+    currentCrc = _crc16_update(currentCrc, buffer[i]); // there is something concerning here, but it is not clear
   }
   otaReceived += written;
 
+  Serial.printf("Successfully wrote %d bytes (Total: %d/%d)\n", written, otaReceived, otaTotalSize);
   mb.Hreg(OTA_STATUS_REG, OTA_STAT_RECEIVING);
 }
 
@@ -287,7 +314,7 @@ void finalizeOTA()
   }
 
   // Verify checksum
-  uint16_t receivedCrc = (mb.Hreg(OTA_CRC_HIGH_REG) << 8) | mb.Hreg(OTA_CRC_LOW_REG);
+  uint16_t receivedCrc = (mb.Hreg(OTA_CRC_HIGH_REG) << 8) | mb.Hreg(OTA_CRC_LOW_REG); // read CRC from registers
   Serial.printf("DEBUG: Received CRC: %04X, Calculated CRC: %04X\n", receivedCrc, currentCrc);
   if (receivedCrc != currentCrc)
   {
