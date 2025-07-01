@@ -1,7 +1,6 @@
 from pymodbus.client import ModbusSerialClient
 import os
 import time
-import crcmod
 import logging
 import colorlog
 
@@ -148,6 +147,7 @@ class OTAUpdater:
 
     def send_firmware(self, file_path, chunk_size_=64):
         """Send firmware file to the device"""
+        start_time = time.time()  # Start timing
         try:
             # First verify device state
             if not self.verify_device_state():
@@ -248,7 +248,7 @@ class OTAUpdater:
                 logging.error("Failed to enter RECEIVING status")
                 return False
 
-            chunk_size = chunk_size_
+            chunk_size = chunk_size_ # Default chunk size in bytes
             total_chunks = (file_size + chunk_size - 1) // chunk_size
             
             for i in range(total_chunks):
@@ -318,7 +318,11 @@ class OTAUpdater:
 
                 # Progress logging
                 if (i+1) % 10 == 0:
-                    logging.info(f"Progress: {((i+1)/total_chunks)*100:.1f}% ({i+1}/{total_chunks})")
+                    current_time = time.time()
+                    elapsed = current_time - start_time
+                    progress = ((i+1)/total_chunks)*100
+                    speed = (i+1)*chunk_size / elapsed / 1024  # KB/s
+                    logging.info(f"Progress: {progress:.1f}% ({i+1}/{total_chunks}) - {speed:.2f} KB/s")
             
             # Add in Python before finalize
             logging.debug(f"Final CRC: {firmware_crc:04X}")
@@ -340,15 +344,20 @@ class OTAUpdater:
             
             logging.debug("Sent finalize command for OTA update")
             if self.wait_for_status(3):  # Wait for SUCCESS status
-                logging.info("OTA update successful!")
+                end_time = time.time()  # End timing
+                duration = end_time - start_time
+                logging.info(f"OTA update successful! Total time: {duration:.2f} seconds")
                 return True
             else:
-                logging.error("OTA finalization failed")
+                end_time = time.time()  # End timing even on failure
+                duration = end_time - start_time
+                logging.error(f"OTA finalization failed after {duration:.2f} seconds")
                 return False
             
-            
         except Exception as e:
-            logging.error(f"Error cuy: {str(e)}")
+            end_time = time.time()  # End timing on exception
+            duration = end_time - start_time
+            logging.error(f"Error after {duration:.2f} seconds: {str(e)}")
             return False
 
 if __name__ == '__main__':
