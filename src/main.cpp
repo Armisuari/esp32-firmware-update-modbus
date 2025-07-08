@@ -1,362 +1,157 @@
-// #define BASIC
-
-#ifdef BASIC
-#include <Arduino.h>
-#include <ModbusRTU.h>
-
-#define SLAVE_ID 1
-#define REG_COUNT 10
-
-ModbusRTU mb;
-
-void setup()
-{
-  Serial.begin(115200);
-  Serial2.begin(9600, SERIAL_8N1, 18, 17); // RX, TX pins (adjust for your board)
-
-  mb.begin(&Serial2); // Omit DE_PIN if your adapter handles direction automatically
-  mb.slave(SLAVE_ID);
-
-  // Setup holding registers
-  for (int i = 0; i < REG_COUNT; i++)
-  {
-    mb.addHreg(i, 0);
-  }
-
-  Serial.println("Modbus Slave Ready");
-}
-
-void loop()
-{
-  mb.task();
-
-  uint16_t regValue = mb.Hreg(0);
-  Serial.printf("Register 0 value: %d\n", regValue);
-
-  delay(10);
-}
-
-#else
-
-// ==========================================================
-
-#include <Arduino.h>
-#include <ModbusRTU.h>
-#include <Update.h>
-
-#define SLAVE_ID 1
-#define TX_PIN 17
-#define RX_PIN 18
-#define DE_PIN 16 // Not used, but can be set if needed
-
-ModbusRTU mb;
-
-// Register Map
-enum
-{
-  OTA_CTRL_REG,       // 0: Control register
-  OTA_STATUS_REG,     // 1: Status register
-  OTA_SIZE_LOW_REG,   // 2: Firmware size low word
-  OTA_SIZE_HIGH_REG,  // 3: Firmware size high word
-  OTA_CRC_LOW_REG,    // 4: CRC16 low byte
-  OTA_CRC_HIGH_REG,   // 5: CRC16 high byte
-  OTA_DATA_START = 10 // 10-41: Data registers (32 bytes)
-};
-
-// OTA Control Commands
-enum
-{
-  OTA_CMD_NONE = 0,
-  OTA_CMD_START = 1,
-  OTA_CMD_WRITE = 2,
-  OTA_CMD_FINALIZE = 3,
-  OTA_CMD_RESET = 4
-};
-
-// OTA Status Codes
-enum
-{
-  OTA_STAT_READY,
-  OTA_STAT_RECEIVING,
-  OTA_STAT_WRITING,
-  OTA_STAT_SUCCESS,
-  OTA_STAT_ERROR
-};
-
-// Global variables
-size_t otaTotalSize = 0;
-size_t otaReceived = 0;
-uint16_t currentCrc = 0;
-
-// Function declarations
-void startOTA();
-void writeOTAData();
-void finalizeOTA();
-void resetOTA();
-uint16_t _crc16_update(uint16_t crc, uint8_t a);
-
-// Add these debug functions
-void print_memory_stats(const char* tag) {
-  size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-  size_t min_heap = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
-  size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+/*
+  Modbus Library for Arduino Example - Modbus RTU Firmware Update - ESP8266/ESP32
+  Update target node to update.
+  Receives firmware to upload and flashes it.
   
-  ESP_LOGI(tag, "Memory Stats:");
-  ESP_LOGI(tag, "Free Heap: %d bytes", free_heap);
-  ESP_LOGI(tag, "Min Free Heap: %d bytes", min_heap);
-  ESP_LOGI(tag, "Largest Block: %d bytes", largest_block);
-}
-
-void setup()
-{
-  Serial.begin(115200);
-  Serial2.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
-  mb.begin(&Serial2, DE_PIN); // Omit DE_PIN if your adapter handles direction automatically
-  mb.slave(SLAVE_ID);
-
-  // Initialize Modbus registers
-  mb.addHreg(OTA_CTRL_REG, 0);
-  mb.addHreg(OTA_STATUS_REG, OTA_STAT_READY);
-  mb.addHreg(OTA_SIZE_LOW_REG, 0);
-  mb.addHreg(OTA_SIZE_HIGH_REG, 0);
-  mb.addHreg(OTA_CRC_LOW_REG, 0);
-  mb.addHreg(OTA_CRC_HIGH_REG, 0);
-
-  // Add 32 registers instead of 16
-  for (int i = 0; i < 32; i++)  // Changed from 16 to 32
-  {
-      mb.addHreg(OTA_DATA_START + i, 0);
-  }
-
-  // Set up OTA control callback
-  mb.onSetHreg(OTA_CTRL_REG, [](TRegister *reg, uint16_t val) -> bool {
-    switch (val) {
-      case OTA_CMD_START:
-        startOTA();
-        break;
-      case OTA_CMD_WRITE:
-        writeOTAData();
-        break;
-      case OTA_CMD_FINALIZE:
-        finalizeOTA();
-        break;
-      case OTA_CMD_RESET:
-        resetOTA();
-        break;
-      default:
-        return false;
-    }
-    return true;
-  });
-
-  Serial.println("Modbus OTA Ready");
-}
-
-void loop()
-{
-  mb.task();
-
-  // uint16_t regValue = mb.Hreg(OTA_CTRL_REG);
-  // Serial.printf("Register 0 value: %d\n", regValue);
-
-  delay(10);
-}
-
-void startOTA()
-{
-  if (mb.Hreg(OTA_STATUS_REG) != OTA_STAT_READY)
-  {
-    Serial.println("OTA already in progress");
-    return;
-  }
-
-  // Get firmware size
-  otaTotalSize = (mb.Hreg(OTA_SIZE_HIGH_REG) << 16 | mb.Hreg(OTA_SIZE_LOW_REG));
-
-  // print high and low size registers values
-  Serial.printf("DEBUG: Size registers: low=%d, high=%d\n",
-                mb.Hreg(OTA_SIZE_LOW_REG), mb.Hreg(OTA_SIZE_HIGH_REG));
-
-  Serial.printf("Received size: %u bytes\n", otaTotalSize);
-
-  if (otaTotalSize == 0)
-  {
-    Serial.println("Invalid firmware size");
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    return;
-  }
-
-  Update.setCryptMode(false);
-
-  // // Initialize Update
-  // if (!Update.begin(otaTotalSize, U_FLASH)) {
-  //   Serial.printf("OTA begin failed: %s\n", Update.errorString());
-  //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-  //   return;
-  // }
-
-  // Modify Update.begin to include partition verification
-  if (!Update.begin(otaTotalSize, U_FLASH)) {
-    Serial.printf("OTA begin failed: %s (error %d)\n", Update.errorString(), Update.getError());
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    return;
-  }
-
-  // otaReceived = 0;
-  // currentCrc = 0;
-  // mb.Hreg(OTA_STATUS_REG, OTA_STAT_RECEIVING);
-  // Serial.printf("OTA started. Size: %d bytes\n", otaTotalSize);
-
-  otaReceived = 0;
-  currentCrc = 0xFFFF;
-  mb.Hreg(OTA_STATUS_REG, OTA_STAT_RECEIVING);
-  Serial.println("OTA ready for data");
-
-  // Print memory stats
-  print_memory_stats("OTA_PRE");
-}
-
-// Increase buffer size to 128 bytes
-#define BUFFER_SIZE 64  // Was 32
-
-void writeOTAData()
-{
-  if (mb.Hreg(OTA_STATUS_REG) != OTA_STAT_RECEIVING)
-  {
-    Serial.println("Not ready to write data");
-    return;
-  }
-
-  mb.Hreg(OTA_STATUS_REG, OTA_STAT_WRITING);
-
-  // Read 32 bytes from data registers
-  uint8_t buffer[BUFFER_SIZE]; // Increased buffer size to 128 bytes
-  size_t bytesToWrite = sizeof(buffer); //  // Default to 32 bytes
-  
-  // Add this before Update.write()
-  if (otaReceived == 0)
-  {
-    Serial.println("First chunk header:");
-    for(int i = 0; i < 32; i++)
-    {
-      Serial.printf("%02X ", buffer[i]);
-      if((i + 1) % 16 == 0) Serial.println();
-    }
-    // if (buffer[0] != 0xE9) {
-    //   Serial.println("Invalid firmware header");
-    //   mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    //   return;
-    // }
-  }
-
-  // Check remaining size
-  size_t remaining = otaTotalSize - otaReceived;
-  // size_t remaining = 0 - otaReceived;
-  Serial.printf("DEBUG: Remaining size: %d bytes\n", remaining);
-  if (remaining < bytesToWrite) {
-    bytesToWrite = remaining;
-  }
-
-  for (int i = 0; i < 32; i++)  // Changed from 16 to 32
-  {
-      uint16_t regVal = mb.Hreg(OTA_DATA_START + i);
-      buffer[i * 2] = regVal >> 8;
-      buffer[i * 2 + 1] = regVal & 0xFF;
-  }
-
-  print_memory_stats("OTA_WRITE");
-
-  if (Update.hasError()) {
-    Serial.printf("Update error before writing: %s\n", Update.errorString());
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    return;
-  }
-
-  // Modify the write operation to include verification
-  Serial.printf("Writing at offset: %d (0x%X)\n", otaReceived, otaReceived);
-  size_t written = Update.write(buffer, bytesToWrite);
-
-  // MOVE CRC UPDATE TO CORRECT POSITION
-  // Update CRC and received count - MOVED AFTER SUCCESSFUL WRITE
-  if (written > 0) {
-    for (size_t i = 0; i < written; i++) {
-        currentCrc = _crc16_update(currentCrc, buffer[i]);
-    }
-    otaReceived += written;
-  }
-
-  // ENHANCED ERROR REPORTING
-  if (written != bytesToWrite) {
-    Serial.printf("Write failed at offset %d: %s (error %d)\n", otaReceived, Update.errorString(), Update.getError());
-    Serial.printf("Expected: %d, Written: %d\n", bytesToWrite, written);
-    Serial.printf("Buffer content: ");
-    for(int i = 0; i < bytesToWrite; i++) {
-        Serial.printf("%02X ", buffer[i]);
-    }
-    Serial.println();
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    return;
-  }
-
-  Serial.printf("Successfully wrote %d bytes (Total: %d/%d)\n", written, otaReceived, otaTotalSize);
-  mb.Hreg(OTA_STATUS_REG, OTA_STAT_RECEIVING);
-}
-
-void finalizeOTA()
-{
-  if (mb.Hreg(OTA_STATUS_REG) != OTA_STAT_RECEIVING)
-  {
-    Serial.println("Not ready to finalize");
-    return;
-  }
-
-  // Verify checksum
-  uint16_t receivedCrc = (mb.Hreg(OTA_CRC_HIGH_REG) << 8) | mb.Hreg(OTA_CRC_LOW_REG); // read CRC from registers
-  Serial.printf("DEBUG: Received CRC: %04X, Calculated CRC: %04X\n", receivedCrc, currentCrc);
-  if (receivedCrc != currentCrc)
-  {
-    Serial.printf("CRC mismatch. Expected: %04X, Got: %04X\n", receivedCrc, currentCrc);
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-    return;
-  }
-
-  Serial.printf("Size registers: low=%d, high=%d\n",
-                mb.Hreg(OTA_SIZE_LOW_REG), mb.Hreg(OTA_SIZE_HIGH_REG));
-
-  // Finalize update
-  if (Update.end())
-  {
-    Serial.println("OTA successful!");
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_SUCCESS);
-  }
-  else
-  {
-    Serial.println("OTA finalize failed");
-    mb.Hreg(OTA_STATUS_REG, OTA_STAT_ERROR);
-  }
-}
-
-void resetOTA()
-{
-  Update.abort();
-  otaTotalSize = 0;
-  otaReceived = 0;
-  currentCrc = 0;
-  mb.Hreg(OTA_STATUS_REG, OTA_STAT_READY);
-  mb.Hreg(OTA_CTRL_REG, 0);
-  Serial.println("OTA reset");
-}
-
-// ESP32 CRC function (already correct - verify match)
-uint16_t _crc16_update(uint16_t crc, uint8_t a) {
-  crc ^= a;
-  for (int i = 0; i < 8; ++i) {
-      if (crc & 1)
-          crc = (crc >> 1) ^ 0xA001;
-      else
-          crc = (crc >> 1);
-  }
-  return crc;
-}
-
+  (c)2021 Alexander Emelianov (a.m.emelianov@gmail.com)
+  https://github.com/emelianov/modbus-esp8266
+*/
+#include <ModbusRTU.h>
+ModbusRTU rtu;
+#if defined (ESP32)
+ #include <Update.h>
+ #define ESP32_SKETCH_SIZE 1310720
 #endif
+#if defined(ESP8266)
+ #include <SoftwareSerial.h>
+ // SoftwareSerial S(D1, D2, false, 256);
+
+ // receivePin, transmitPin, inverse_logic, bufSize, isrBufSize
+ // connect RX to D2 (GPIO4, Arduino pin 4), TX to D1 (GPIO5, Arduino pin 4)
+ SoftwareSerial S(4, 5);
+#endif
+
+#define UPDATE_ENABLE 301
+#define UPDATE_FILE 301
+#define SLAVE_ID 1
+#define MAX_CHUNK_SIZE 96   // Updated to match Python client
+
+// Add buffer size definition for better performance
+#define SERIAL_BUFFER_SIZE 1024
+
+uint32_t written = 0;
+uint32_t updateStartTime = 0;
+uint32_t lastProgressTime = 0;
+uint32_t lastChunkTime = 0;    // Track time between chunks
+
+uint16_t update_enable(TRegister* reg, uint16_t val) {
+    uint32_t sketchSpace;
+    if (rtu.Reg(reg->address)) {
+        if (COIL_BOOL(val))
+            return BIT_VAL(true);    
+        Serial.println("!");
+        Serial.print("Written: ");
+        Serial.println(written * 2);
+        
+        // Calculate and print update statistics
+        uint32_t updateTime = (millis() - updateStartTime) / 1000;
+        float updateSpeed = (written * 2.0) / updateTime / 1024.0; // KB/s
+        
+        Serial.printf("Update completed in %u seconds\n", updateTime);
+        Serial.printf("Average speed: %.2f KB/s\n", updateSpeed);
+        
+        if(Update.end(true)){ //true to set the size to the current progress
+            Serial.println("Update Success. \nRebooting...");
+            esp_restart(); // Reboot the ESP after successful update
+        }
+        return BIT_VAL(false);
+    }
+    #ifdef ESP8266
+    sketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+   #else
+    sketchSpace = ESP32_SKETCH_SIZE;
+   #endif
+    Serial.printf("Starting update. FW max size: %ld\n", sketchSpace);
+    if(!Update.begin(sketchSpace)) {
+        Update.printError(Serial);
+        return BIT_VAL(false);
+    }
+    written = 0;
+    updateStartTime = millis();
+    lastProgressTime = updateStartTime;
+    return BIT_VAL(true);
+}
+
+// Expected arguments are:
+// func = EX_WRITE_FILE_REC
+// fileNum = UPDATE_FILE
+// recNumber ignored
+// recLength = data size (words)
+// frame = data to write ptr 
+Modbus::ResultCode handle_file(Modbus::FunctionCode func, uint16_t fileNum, uint16_t recNumber, uint16_t recLength, uint8_t* frame) {
+    if (func != Modbus::FC_WRITE_FILE_REC) {
+      Serial.println("X:func");
+      return Modbus::EX_ILLEGAL_FUNCTION;
+    }
+    if (!rtu.Reg(COIL(UPDATE_ENABLE))) {
+      Serial.println("X:idle");
+      return Modbus::EX_ILLEGAL_VALUE;
+    }
+    if (fileNum != UPDATE_FILE) {
+      Serial.println("X:file");
+      return Modbus::EX_ILLEGAL_VALUE;
+    }
+    
+    // Print more diagnostic information
+    Serial.printf("Received chunk: %d bytes (rec=%d)\n", recLength * 2, recNumber);
+    
+    // Calculate byte length and update progress
+    uint16_t byteLength = recLength * 2;
+    
+    // Calculate time since last chunk (debug info)
+    uint32_t now = millis();
+    uint32_t chunkInterval = now - lastChunkTime;
+    lastChunkTime = now;
+    
+    // Show progress periodically (once per second)
+    if (now - lastProgressTime >= 1000) {
+      float percent = 0;
+      if (ESP32_SKETCH_SIZE > 0) {
+        percent = (written * 2.0 * 100.0) / ESP32_SKETCH_SIZE;
+      }
+      Serial.printf("Progress: %.1f%% (%u bytes), Chunk interval: %ums\n", 
+                    percent, written * 2, chunkInterval);
+      lastProgressTime = now;
+    }
+    
+    // Add minimal processing delay if chunks are coming too fast
+    if (chunkInterval < 10) {  // If chunks arrive faster than 10ms apart
+        delayMicroseconds(500); // Brief delay to allow internal processing
+    }
+    
+    // Write data with optimized buffer handling
+    if(Update.write(frame, byteLength) != byteLength){
+      Serial.println("Update error:");
+      Update.printError(Serial);
+      return Modbus::EX_ILLEGAL_VALUE;
+    }
+    
+    written += recLength;
+    return Modbus::EX_SUCCESS;
+}
+
+void setup() {
+    Serial.begin(115200);
+#if defined(ESP8266)
+    S.begin(19200, SWSERIAL_8N1);
+    rtu.begin(&S);
+#else
+    // Increased buffer sizes for faster transfers
+    Serial2.setRxBufferSize(SERIAL_BUFFER_SIZE);
+    Serial2.begin(115200, SERIAL_8N1, 18, 17);
+    rtu.begin(&Serial2);
+ #endif
+    rtu.server(SLAVE_ID);
+    rtu.onFile(handle_file);
+    rtu.addReg(COIL(UPDATE_ENABLE));
+    rtu.onSet(COIL(UPDATE_ENABLE), update_enable);
+    
+    Serial.println("\nModbus RTU OTA Server Ready");
+    Serial.printf("Slave ID: %d, Chunk size: %d bytes, Buffer: %d bytes\n", 
+                  SLAVE_ID, MAX_CHUNK_SIZE, SERIAL_BUFFER_SIZE);
+}
+
+void loop() {
+    rtu.task();
+    yield();
+}
