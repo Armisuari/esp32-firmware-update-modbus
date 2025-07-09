@@ -1,171 +1,192 @@
-/*
-  Modbus Library for Arduino Example - Modbus RTU Firmware Update - ESP8266/ESP32
-  Update target node to update.
-  Receives firmware to upload and flashes it.
-
-  (c)2021 Alexander Emelianov (a.m.emelianov@gmail.com)
-  https://github.com/emelianov/modbus-esp8266
-*/
 #include <ModbusRTU.h>
-ModbusRTU rtu;
-#if defined(ESP32)
 #include <Update.h>
-#define ESP32_SKETCH_SIZE 1310720
-#endif
-#if defined(ESP8266)
-#include <SoftwareSerial.h>
-// SoftwareSerial S(D1, D2, false, 256);
+#include <esp_log.h>
 
-// receivePin, transmitPin, inverse_logic, bufSize, isrBufSize
-// connect RX to D2 (GPIO4, Arduino pin 4), TX to D1 (GPIO5, Arduino pin 4)
-SoftwareSerial S(4, 5);
-#endif
+static const char* TAG = "OTA_UPDATE";
 
-#define UPDATE_ENABLE 301
-#define UPDATE_FILE 301
-#define SLAVE_ID 1
-#define MAX_CHUNK_SIZE 96 // Updated to match Python client
+// Constants
+constexpr uint16_t UPDATE_ENABLE = 301;
+constexpr uint16_t UPDATE_FILE = 301;
+constexpr uint8_t SLAVE_ID = 1;
+constexpr uint16_t MAX_CHUNK_SIZE = 64;
+constexpr uint16_t SERIAL_BUFFER_SIZE = 1024;
+constexpr uint32_t ESP32_SKETCH_SIZE = 1310720;
+constexpr uint32_t PROGRESS_INTERVAL_MS = 1000;
+constexpr uint32_t MIN_CHUNK_INTERVAL_MS = 10;
+constexpr uint32_t SERIAL_BAUDRATE = 230400; // Example: 230400 baud, safe for many RS485 adapters/cables
+constexpr uint16_t UPDATE_SIZE_REG = 302; // New register for firmware size
 
-// Add buffer size definition for better performance
-#define SERIAL_BUFFER_SIZE 1024
+// Global variables
+ModbusRTU rtu;
+struct UpdateState {
+  uint32_t written = 0;
+  uint32_t updateStartTime = 0;
+  uint32_t lastProgressTime = 0;
+  uint32_t lastChunkTime = 0;
+} updateState;
 
-uint32_t written = 0;
-uint32_t updateStartTime = 0;
-uint32_t lastProgressTime = 0;
-uint32_t lastChunkTime = 0; // Track time between chunks
+uint32_t expectedFirmwareSize = ESP32_SKETCH_SIZE; // Default fallback
 
-uint16_t update_enable(TRegister *reg, uint16_t val)
-{
-  uint32_t sketchSpace;
-  if (rtu.Reg(reg->address))
-  {
-    if (COIL_BOOL(val))
-      return BIT_VAL(true);
-    Serial.println("!");
-    Serial.print("Written: ");
-    Serial.println(written * 2);
+// Function declarations
+void setupSerial();
+void setupModbus();
+void printUpdateStats(uint32_t written, uint32_t updateTime);
+void printProgress(uint32_t written, uint32_t chunkInterval);
+bool startUpdate();
 
-    // Calculate and print update statistics
-    uint32_t updateTime = (millis() - updateStartTime) / 1000;
-    float updateSpeed = (written * 2.0) / updateTime / 1024.0; // KB/s
-
-    Serial.printf("Update completed in %u seconds\n", updateTime);
-    Serial.printf("Average speed: %.2f KB/s\n", updateSpeed);
-
-    if (Update.end(true))
-    { // true to set the size to the current progress
-      Serial.println("Update Success. \nRebooting...");
-      esp_restart(); // Reboot the ESP after successful update
-    }
-    return BIT_VAL(false);
+uint16_t update_enable(TRegister* reg, uint16_t val) {
+  if (!rtu.Reg(reg->address)) {
+    return BIT_VAL(startUpdate());
   }
-#ifdef ESP8266
-  sketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
-#else
-  sketchSpace = ESP32_SKETCH_SIZE;
-#endif
-  Serial.printf("Starting update. FW max size: %ld\n", sketchSpace);
-  if (!Update.begin(sketchSpace))
-  {
-    Update.printError(Serial);
-    return BIT_VAL(false);
+
+  if (COIL_BOOL(val)) {
+    return BIT_VAL(true);
   }
-  written = 0;
-  updateStartTime = millis();
-  lastProgressTime = updateStartTime;
-  return BIT_VAL(true);
+
+  ESP_LOGI(TAG, "Written: %u bytes", updateState.written);
+  uint32_t updateTime = (millis() - updateState.updateStartTime) / 1000;
+  printUpdateStats(updateState.written, updateTime);
+
+  if (Update.end(true)) {
+    ESP_LOGI(TAG, "Update Success. Rebooting...");
+    esp_restart();
+  }
+  return BIT_VAL(false);
 }
 
-// Expected arguments are:
-// func = EX_WRITE_FILE_REC
-// fileNum = UPDATE_FILE
-// recNumber ignored
-// recLength = data size (words)
-// frame = data to write ptr
-Modbus::ResultCode handle_file(Modbus::FunctionCode func, uint16_t fileNum, uint16_t recNumber, uint16_t recLength, uint8_t *frame)
-{
-  if (func != Modbus::FC_WRITE_FILE_REC)
-  {
-    Serial.println("X:func");
-    return Modbus::EX_ILLEGAL_FUNCTION;
-  }
-  if (!rtu.Reg(COIL(UPDATE_ENABLE)))
-  {
-    Serial.println("X:idle");
-    return Modbus::EX_ILLEGAL_VALUE;
-  }
-  if (fileNum != UPDATE_FILE)
-  {
-    Serial.println("X:file");
-    return Modbus::EX_ILLEGAL_VALUE;
-  }
+Modbus::ResultCode handle_file(Modbus::FunctionCode func, uint16_t fileNum, 
+               uint16_t recNumber, uint16_t recLength, uint8_t* frame) {
+  if (func != Modbus::FC_WRITE_FILE_REC) return Modbus::EX_ILLEGAL_FUNCTION;
+  if (!rtu.Reg(COIL(UPDATE_ENABLE))) return Modbus::EX_ILLEGAL_VALUE;
+  if (fileNum != UPDATE_FILE) return Modbus::EX_ILLEGAL_VALUE;
 
-  // Print more diagnostic information
-  Serial.printf("Received chunk: %d bytes (rec=%d)\n", recLength * 2, recNumber);
-
-  // Calculate byte length and update progress
   uint16_t byteLength = recLength * 2;
-
-  // Calculate time since last chunk (debug info)
   uint32_t now = millis();
-  uint32_t chunkInterval = now - lastChunkTime;
-  lastChunkTime = now;
+  uint32_t chunkInterval = now - updateState.lastChunkTime;
+  updateState.lastChunkTime = now;
 
-  // Show progress periodically (once per second)
-  if (now - lastProgressTime >= 1000)
-  {
-    float percent = 0;
-    if (ESP32_SKETCH_SIZE > 0)
-    {
-      percent = (written * 2.0 * 100.0) / ESP32_SKETCH_SIZE;
-    }
-    Serial.printf("Progress: %.1f%% (%u bytes), Chunk interval: %ums\n",
-                  percent, written * 2, chunkInterval);
-    lastProgressTime = now;
+  if (now - updateState.lastProgressTime >= PROGRESS_INTERVAL_MS) {
+    printProgress(updateState.written, chunkInterval);
+    updateState.lastProgressTime = now;
   }
 
-  // Add minimal processing delay if chunks are coming too fast
-  if (chunkInterval < 10)
-  {                         // If chunks arrive faster than 10ms apart
-    delayMicroseconds(500); // Brief delay to allow internal processing
+  if (chunkInterval < MIN_CHUNK_INTERVAL_MS) {
+    delayMicroseconds(500);
   }
 
-  // Write data with optimized buffer handling
-  if (Update.write(frame, byteLength) != byteLength)
-  {
-    Serial.println("Update error:");
+  if (Update.write(frame, byteLength) != byteLength) {
+    ESP_LOGE(TAG, "Update write error:");
     Update.printError(Serial);
     return Modbus::EX_ILLEGAL_VALUE;
   }
 
-  written += recLength;
+  // Track actual bytes written, not register count
+  updateState.written += byteLength;  // Use byteLength (not recLength) to track actual bytes
   return Modbus::EX_SUCCESS;
 }
 
-void setup()
-{
+uint16_t update_size_setter(TRegister* reg, uint16_t val) {
+  // This setter will be called for each 16-bit word written to the register
+  // We'll use two consecutive registers (302, 303) for a 32-bit value
+  static uint16_t size_low = 0;
+  
+  // Extract the numeric value from TAddress
+  uint16_t regAddr = reg->address.address;
+  
+  if (regAddr == UPDATE_SIZE_REG) {
+    size_low = val;
+    ESP_LOGI(TAG, "Firmware size low word set to %u", val);
+    return val;
+  } else if (regAddr == (UPDATE_SIZE_REG + 1)) {
+    expectedFirmwareSize = (uint32_t(val) << 16) | size_low;
+    ESP_LOGI(TAG, "Expected firmware size set to %u bytes", expectedFirmwareSize);
+    return val;
+  }
+  return val;
+}
+
+void setup() {
+  setupSerial();
+  setupModbus();
+  ESP_LOGI(TAG, "\nModbus RTU OTA Server Ready");
+  ESP_LOGI(TAG, "Slave ID: %d, Chunk size: %d bytes, Buffer: %d bytes",
+         SLAVE_ID, MAX_CHUNK_SIZE, SERIAL_BUFFER_SIZE);
+
+  Serial.println("Modbus RTU OTA Server Ready");
+  Serial.printf("Slave ID: %d, Chunk size: %d bytes, Buffer: %d bytes\n",
+         SLAVE_ID, MAX_CHUNK_SIZE, SERIAL_BUFFER_SIZE);
+  
+  vTaskDelay(4000 / portTICK_PERIOD_MS); // Wait for 4 seconds before starting the task
+  Serial.println("Starting Modbus RTU OTA Server...");
+}
+
+void loop() {
+  rtu.task();
+  yield();
+}
+
+void setupSerial() {
   Serial.begin(115200);
-#if defined(ESP8266)
-  S.begin(19200, SWSERIAL_8N1);
-  rtu.begin(&S);
-#else
-  // Increased buffer sizes for faster transfers
   Serial2.setRxBufferSize(SERIAL_BUFFER_SIZE);
-  Serial2.begin(115200, SERIAL_8N1, 18, 17);
+  Serial2.begin(SERIAL_BAUDRATE, SERIAL_8N1, 18, 17); // Use the new baudrate here
+}
+
+void setupModbus() {
   rtu.begin(&Serial2);
-#endif
   rtu.server(SLAVE_ID);
   rtu.onFile(handle_file);
   rtu.addReg(COIL(UPDATE_ENABLE));
   rtu.onSet(COIL(UPDATE_ENABLE), update_enable);
-
-  Serial.println("\nModbus RTU OTA Server Ready");
-  Serial.printf("Slave ID: %d, Chunk size: %d bytes, Buffer: %d bytes\n",
-                SLAVE_ID, MAX_CHUNK_SIZE, SERIAL_BUFFER_SIZE);
+  // Add two holding registers for the 32-bit firmware size
+  rtu.addHreg(UPDATE_SIZE_REG, 0);
+  rtu.addHreg(UPDATE_SIZE_REG + 1, 0);
+  rtu.onSetHreg(UPDATE_SIZE_REG, update_size_setter);
+  rtu.onSetHreg(UPDATE_SIZE_REG + 1, update_size_setter);
 }
 
-void loop()
-{
-  rtu.task();
-  yield();
+bool startUpdate() {
+  ESP_LOGI(TAG, "Starting update. FW max size: %u", ESP32_SKETCH_SIZE);
+  
+  // Reset state before starting update
+  updateState = {}; 
+  updateState.updateStartTime = millis();
+  updateState.lastProgressTime = updateState.updateStartTime;
+  
+  // Log the expected firmware size for reference
+  ESP_LOGI(TAG, "Expected firmware size: %u bytes", expectedFirmwareSize);
+  
+  if(!Update.begin(ESP32_SKETCH_SIZE)) {
+    ESP_LOGE(TAG, "Failed to begin update");
+    Update.printError(Serial);
+    return false;
+  }
+  return true;
+}
+
+void printUpdateStats(uint32_t written, uint32_t updateTime) {
+  float updateSpeed = (float)written / updateTime / 1024.0; // KB/s
+  ESP_LOGI(TAG, "Update completed in %u seconds", updateTime);
+  ESP_LOGI(TAG, "Total bytes written: %u", written);
+  ESP_LOGI(TAG, "Average speed: %.2f KB/s", updateSpeed);
+}
+
+void printProgress(uint32_t written, uint32_t chunkInterval) {
+  // Use the actual byte count directly - no need to multiply by 2
+  uint32_t bytesWritten = written;
+  
+  // Calculate percentage with bounds check
+  float percent;
+  if (expectedFirmwareSize > 0) {
+    percent = (float)bytesWritten * 100.0f / expectedFirmwareSize;
+    // Cap at 100% to avoid confusion
+    if (percent > 100.0f) {
+      percent = 100.0f;
+    }
+  } else {
+    percent = 0.0f;
+  }
+  
+  // Debug print all values to help diagnose
+  ESP_LOGI(TAG, "Progress: %.1f%% (%u/%u bytes), Chunk interval: %ums",
+           percent, bytesWritten, expectedFirmwareSize, chunkInterval);
 }
