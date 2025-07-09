@@ -31,24 +31,28 @@ logger.addHandler(handler)
 SLAVE_ID = 1
 UPDATE_ENABLE = 301
 UPDATE_FILE = 301
-CHUNK_SIZE = 96  # Reduced chunk size for reliability
+UPDATE_SIZE_REG = 302  # Must match ESP32
+CHUNK_SIZE = 64  # Reduced chunk size for reliability
 MAX_RETRIES = 3
 
 # Serial port settings
 SERIAL_PORT = '/dev/cu.usbmodem58A80421031'  # Update this to match your port
-BAUDRATE = 115200
+BAUDRATE = 230400  # Increased baudrate for better performance
 
 # Flask app
 app = Flask(__name__)
 
-# Add global variable to track update progress
+# Update the progress tracking structure to include update state
 update_progress = {
     'percent': 0,
+    'bytes_sent': 0,
+    'total_bytes': 0,
     'chunks_sent': 0,
     'total_chunks': 0,
     'speed': 0,
     'status': 'Idle',
-    'error': None
+    'error': None,
+    'completed': False  # Flag to prevent progress reset
 }
 
 # HTML template
@@ -98,8 +102,9 @@ HTML_TEMPLATE = """
                         statusElement.className = 'error';
                     } else {
                         let statusText = data.status;
-                        if (data.chunks_sent > 0) {
-                            statusText += ' - Chunk ' + data.chunks_sent + '/' + data.total_chunks;
+                        if (data.bytes_sent > 0) {
+                            statusText += ' - ' + Math.round(data.bytes_sent/1024) + ' KB / ' + 
+                                         Math.round(data.total_bytes/1024) + ' KB';
                             if (data.speed > 0) {
                                 statusText += ' (' + data.speed.toFixed(2) + ' KB/s)';
                             }
@@ -109,7 +114,7 @@ HTML_TEMPLATE = """
                     }
                     
                     // Continue polling if not complete
-                    if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error) {
+                    if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error && !data.completed) {
                         setTimeout(updateProgress, 500);
                     }
                 })
@@ -378,20 +383,32 @@ def index():
 def get_progress():
     return update_progress
 
+def set_firmware_size(client, firmware_size):
+    """Write the firmware size as two 16-bit registers (little endian)"""
+    size_low = firmware_size & 0xFFFF
+    size_high = (firmware_size >> 16) & 0xFFFF
+    reg_kwargs = {SLAVE_PARAM: SLAVE_ID}
+    # Write low word first, then high word
+    client.write_register(address=UPDATE_SIZE_REG, value=size_low, **reg_kwargs)
+    client.write_register(address=UPDATE_SIZE_REG + 1, value=size_high, **reg_kwargs)
+
 @app.route('/update', methods=['POST'])
 def update():
     global update_progress
     client = None
     start_time = time.time()
     
-    # Reset progress tracking
+    # Reset progress tracking with completed flag
     update_progress = {
         'percent': 0,
+        'bytes_sent': 0,
+        'total_bytes': 0,
         'chunks_sent': 0,
         'total_chunks': 0,
         'speed': 0,
         'status': 'Starting',
-        'error': None
+        'error': None,
+        'completed': False
     }
     
     try:
@@ -406,6 +423,9 @@ def update():
         firmware_data = firmware_file.read()
         firmware_size = len(firmware_data)
         
+        # Update progress info
+        update_progress['total_bytes'] = firmware_size
+        
         if firmware_size == 0:
             return 'Empty firmware file', 400
         
@@ -415,7 +435,8 @@ def update():
         
         # Connect to device for initial setup
         client = connect_modbus()
-        
+        # Set firmware size on ESP32 before enabling update mode
+        set_firmware_size(client, firmware_size)
         # Enable update mode
         coil_kwargs = {SLAVE_PARAM: SLAVE_ID}
         result = client.write_coil(address=UPDATE_ENABLE, value=True, **coil_kwargs)
@@ -438,12 +459,16 @@ def update():
         
         # Update progress info
         update_progress['total_chunks'] = total_chunks
-        update_progress['status'] = 'Uploading'
         
         chunks_sent = 0
         success = False
         
         for retry in range(MAX_RETRIES):
+            # Skip retry if we've already completed the update
+            if update_progress['completed']:
+                logging.info("Update already completed, skipping retry")
+                break
+                
             if retry > 0:
                 logging.warning(f"Retry {retry}/{MAX_RETRIES}")
                 time.sleep(1)
@@ -476,22 +501,36 @@ def update():
                     return 'Failed to re-establish dedicated serial connection', 500
             
             for offset in range(0, firmware_size, CHUNK_SIZE):
+                # Skip processing if update is already completed
+                if update_progress['completed']:
+                    break
+                    
                 chunk = firmware_data[offset:offset + CHUNK_SIZE]
                 registers = bytes_to_registers(chunk)
                 chunks_sent += 1
                 
-                # Update progress info
+                # Update progress tracking
                 update_progress['chunks_sent'] = chunks_sent
-                update_progress['percent'] = (chunks_sent / total_chunks) * 100
+                
+                # Calculate bytes sent - make sure we don't exceed the total
+                bytes_sent = min(offset + len(chunk), firmware_size)
+                update_progress['bytes_sent'] = bytes_sent
+                
+                # Calculate percentage - cap at 100%
+                percent = min(100, (bytes_sent / firmware_size) * 100)
+                update_progress['percent'] = percent
                 
                 # Calculate speed
                 elapsed = time.time() - start_time
-                speed = (offset + len(chunk)) / elapsed / 1024 if elapsed > 0 else 0
-                update_progress['speed'] = speed
+                update_progress['speed'] = bytes_sent / elapsed / 1024 if elapsed > 0 else 0
+                
+                # Mark as completed if we're at 100%
+                if percent >= 100:
+                    update_progress['completed'] = True
                 
                 # Log progress for every 10th chunk or first/last chunk
                 if chunks_sent % 10 == 0 or chunks_sent == 1 or chunks_sent == total_chunks:
-                    logging.info(f"Progress: {update_progress['percent']:.1f}% ({chunks_sent}/{total_chunks}) - {speed:.2f} KB/s")
+                    logging.info(f"Progress: {update_progress['percent']:.1f}% ({bytes_sent}/{firmware_size} bytes) - {update_progress['speed']:.2f} KB/s")
                 
                 # Try to write the chunk
                 record_num = offset // CHUNK_SIZE  # Use sequential record numbers
@@ -536,6 +575,13 @@ def update():
                     success = False
                     break
                 
+                # Check if we're on the last chunk
+                is_last_chunk = (offset + CHUNK_SIZE >= firmware_size)
+                if is_last_chunk and success:
+                    logging.info("Last chunk processed successfully")
+                    update_progress['completed'] = True
+                    update_progress['percent'] = 100
+                
                 # Short delay between chunks - slightly increase for stability
                 time.sleep(0.01)
     
@@ -544,48 +590,66 @@ def update():
             update_progress['error'] = 'Failed to upload firmware after retries'
             return 'Failed to upload firmware after retries', 500
         
-        # Complete update - check if client exists first
-        if client is None:
-            client = connect_modbus()
+        # After the update loop completes successfully
+        if success:
+            logging.info("Firmware update successful")
             
-        client.write_coil(address=UPDATE_ENABLE, value=False, slave=SLAVE_ID)
-        client.close()
-        client = None
-        
-        # Calculate statistics
-        end_time = time.time()
-        duration = end_time - start_time
-        transfer_rate = firmware_size / duration / 1024 if duration > 0 else 0
-        
-        logging.info(f"Update completed in {duration:.2f} seconds ({transfer_rate:.2f} KB/s)")
-        
-        # Update progress info
-        update_progress['status'] = 'Complete'
-        update_progress['percent'] = 100
-        
-        # Fix the success HTML template - remove any reference to 'font'
-        return f"""
-        <html>
-        <head>
-            <title>Update Complete</title>
-            <style>
-                body {{ font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; }}
-                .success {{ background-color: #dff0d8; border: 1px solid #d6e9c6; padding: 15px; border-radius: 4px; }}
-                h2 {{ color: #3c763d; }}
-            </style>
-        </head>
-        <body>
-            <div class="success">
-                <h2>Firmware Update Complete</h2>
-                <p>File: {os.path.basename(filename)}</p>
-                <p>Size: {firmware_size} bytes</p>
-                <p>Time: {duration:.2f} seconds</p>
-                <p>Speed: {transfer_rate:.2f} KB/s</p>
-                <p><a href="/">Back to Update Page</a></p>
-            </div>
-        </body>
-        </html>
-        """
+            # Complete update - check if client exists first
+            if client is None:
+                try:
+                    client = connect_modbus()
+                except Exception as e:
+                    # It's okay if we can't connect - the device might be rebooting
+                    logging.info(f"Could not reconnect to device, likely rebooting: {e}")
+                    client = None
+            
+            # Try to disable update mode, but don't fail if it doesn't work
+            # (device might be rebooting)
+            if client:
+                try:
+                    client.write_coil(address=UPDATE_ENABLE, value=False, slave=SLAVE_ID)
+                    client.close()
+                except Exception as e:
+                    logging.info(f"Could not disable update mode, device likely rebooting: {e}")
+                finally:
+                    client = None
+            
+            # Calculate statistics
+            end_time = time.time()
+            duration = end_time - start_time
+            transfer_rate = firmware_size / duration / 1024 if duration > 0 else 0
+            
+            logging.info(f"Update completed in {duration:.2f} seconds ({transfer_rate:.2f} KB/s)")
+            
+            # Update progress info at completion
+            update_progress['status'] = 'Complete'
+            update_progress['percent'] = 100
+            update_progress['completed'] = True
+            
+            # Update the HTML template to show better progress information
+            return f"""
+            <html>
+            <head>
+                <title>Update Complete</title>
+                <style>
+                    body {{ font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; }}
+                    .success {{ background-color: #dff0d8; border: 1px solid #d6e9c6; padding: 15px; border-radius: 4px; }}
+                    h2 {{ color: #3c763d; }}
+                    .stat {{ margin-bottom: 10px; }}
+                </style>
+            </head>
+            <body>
+                <div class="success">
+                    <h2>Firmware Update Complete</h2>
+                    <div class="stat">File: {os.path.basename(filename)}</div>
+                    <div class="stat">Size: {firmware_size} bytes</div>
+                    <div class="stat">Time: {duration:.2f} seconds</div>
+                    <div class="stat">Speed: {transfer_rate:.2f} KB/s</div>
+                    <p><a href="/">Back to Update Page</a></p>
+                </div>
+            </body>
+            </html>
+            """
     
     except Exception as e:
         logging.error(f"Update failed: {str(e)}", exc_info=True)
