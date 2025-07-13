@@ -8,12 +8,12 @@ static const char* TAG = "OTA_UPDATE";
 constexpr uint16_t UPDATE_ENABLE = 301;
 constexpr uint16_t UPDATE_FILE = 301;
 constexpr uint8_t SLAVE_ID = 1;
-constexpr uint16_t MAX_CHUNK_SIZE = 64;
+constexpr uint16_t MAX_CHUNK_SIZE = 96; // 96 bytes
 constexpr uint16_t SERIAL_BUFFER_SIZE = 1024;
 constexpr uint32_t ESP32_SKETCH_SIZE = 1310720;
 constexpr uint32_t PROGRESS_INTERVAL_MS = 1000;
 constexpr uint32_t MIN_CHUNK_INTERVAL_MS = 10;
-constexpr uint32_t SERIAL_BAUDRATE = 230400; // Example: 230400 baud, safe for many RS485 adapters/cables
+constexpr uint32_t SERIAL_BAUDRATE = 115200;
 constexpr uint16_t UPDATE_SIZE_REG = 302; // New register for firmware size
 
 // Global variables
