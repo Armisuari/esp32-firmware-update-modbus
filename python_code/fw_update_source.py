@@ -616,10 +616,12 @@ def update():
             
             # Calculate statistics
             end_time = time.time()
-            duration = end_time - start_time
-            transfer_rate = firmware_size / duration / 1024 if duration > 0 else 0
+            duration_second = end_time - start_time
+            duration_minutes = duration_second / 60
+            transfer_rate = firmware_size / duration_second / 1024 if duration_second > 0 else 0
             
-            logging.info(f"Update completed in {duration:.2f} seconds ({transfer_rate:.2f} KB/s)")
+            logging.info(f"Update completed in {duration_minutes:.2f} minutes ({duration_second:.2f} seconds)")
+            logging.info(f"Transfer rate: {transfer_rate:.2f} KB/s")
             
             # Update progress info at completion
             update_progress['status'] = 'Complete'
@@ -643,7 +645,7 @@ def update():
                     <h2>Firmware Update Complete</h2>
                     <div class="stat">File: {os.path.basename(filename)}</div>
                     <div class="stat">Size: {firmware_size} bytes</div>
-                    <div class="stat">Time: {duration:.2f} seconds</div>
+                    <div class="stat">Time: {duration_minutes:.2f} minutes ({duration_second:.2f} seconds)</div>
                     <div class="stat">Speed: {transfer_rate:.2f} KB/s</div>
                     <p><a href="/">Back to Update Page</a></p>
                 </div>
@@ -659,7 +661,7 @@ def update():
         update_progress['error'] = str(e)
         
         # Calculate duration even for failed updates
-        duration = time.time() - start_time
+        duration_second = time.time() - start_time
         
         # Ensure device is reset
         if client:
@@ -671,7 +673,7 @@ def update():
         
         close_dedicated_serial()
         
-        return f'Update failed after {duration:.2f} seconds: {str(e)}', 500
+        return f'Update failed after {duration_minutes:.2f} minutes ({duration_second:.2f} seconds): {str(e)}', 500
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=True)
