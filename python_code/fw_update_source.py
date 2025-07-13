@@ -31,13 +31,13 @@ logger.addHandler(handler)
 SLAVE_ID = 1
 UPDATE_ENABLE = 301
 UPDATE_FILE = 301
-UPDATE_SIZE_REG = 302  # Must match ESP32
-CHUNK_SIZE = 64  # Reduced chunk size for reliability
+UPDATE_SIZE_REG = 302
+CHUNK_SIZE = 96
 MAX_RETRIES = 3
 
 # Serial port settings
 SERIAL_PORT = '/dev/cu.usbmodem58A80421031'  # Update this to match your port
-BAUDRATE = 230400  # Increased baudrate for better performance
+BAUDRATE = 115200
 
 # Flask app
 app = Flask(__name__)
@@ -645,6 +645,8 @@ def update():
                     <h2>Firmware Update Complete</h2>
                     <div class="stat">File: {os.path.basename(filename)}</div>
                     <div class="stat">Size: {firmware_size} bytes</div>
+                    <div class="stat">Chunks Sized: {CHUNK_SIZE} bytes (each)</div>
+                    <div class="stat">Baud Rate: {BAUDRATE} bps</div>
                     <div class="stat">Time: {duration_minutes:.2f} minutes ({duration_second:.2f} seconds)</div>
                     <div class="stat">Speed: {transfer_rate:.2f} KB/s</div>
                     <p><a href="/">Back to Update Page</a></p>
