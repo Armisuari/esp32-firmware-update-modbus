@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>ESP32 Firmware Update</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+
+        h1 {
+            color: #333;
+        }
+
+        .container {
+            border: 1px solid #ddd;
+            padding: 20px;
+            border-radius: 5px;
+        }
+
+        .form-group {
+            margin-bottom: 15px;
+        }
+
+        .btn {
+            background-color: #4CAF50;
+            color: white;
+            padding: 10px 15px;
+            border: none;
+            cursor: pointer;
+        }
+
+        .btn:hover {
+            background-color: #45a049;
+        }
+
+        #progress-container {
+            display: none;
+            margin-top: 20px;
+        }
+
+        #progress-bar {
+            width: 100%;
+            background-color: #f1f1f1;
+            border-radius: 5px;
+        }
+
+        #progress {
+            height: 30px;
+            background-color: #4CAF50;
+            border-radius: 5px;
+            text-align: center;
+            line-height: 30px;
+            color: white;
+            transition: width 0.5s;
+        }
+
+        #status {
+            margin-top: 10px;
+        }
+
+        .info {
+            color: #31708f;
+        }
+
+        .error {
+            color: #a94442;
+            font-weight: bold;
+        }
+    </style>
+    <script>
+        function startUpdate() {
+            document.getElementById('progress-container').style.display = 'block';
+            document.getElementById('upload-form').style.display = 'none';
+
+            // Start polling for progress updates
+            updateProgress();
+            return true;
+        }
+
+        function updateProgress() {
+            fetch('/progress')
+                .then(response => response.json())
+                .then(data => {
+                    // Update progress bar
+                    let progressBar = document.getElementById('progress');
+                    progressBar.style.width = data.percent + '%';
+                    progressBar.innerText = data.percent.toFixed(1) + '%';
+
+                    // Update status message
+                    let statusElement = document.getElementById('status');
+
+                    if (data.error) {
+                        statusElement.innerHTML = '<span class="error">Error: ' + data.error + '</span>';
+                        statusElement.className = 'error';
+                    } else {
+                        let statusText = data.status;
+                        if (data.bytes_sent > 0) {
+                            statusText += ' - ' + Math.round(data.bytes_sent / 1024) + ' KB / ' +
+                                Math.round(data.total_bytes / 1024) + ' KB';
+                            if (data.speed > 0) {
+                                statusText += ' (' + data.speed.toFixed(2) + ' KB/s)';
+                            }
+                        }
+                        statusElement.innerText = statusText;
+                        statusElement.className = 'info';
+                    }
+
+                    // Continue polling if not complete
+                    if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error && !data.completed) {
+                        setTimeout(updateProgress, 500);
+                    }
+                })
+                .catch(error => {
+                    console.error('Error fetching progress:', error);
+                    setTimeout(updateProgress, 1000);
+                });
+        }
+    </script>
+</head>
+
+<body>
+    <h1>ESP32 Firmware Update</h1>
+    <div class="container">
+        <form id="upload-form" method="POST" action="/update" enctype="multipart/form-data"
+            onsubmit="return startUpdate();">
+            <div class="form-group">
+                <label for="firmware">Select Firmware File (.bin):</label>
+                <input type="file" id="firmware" name="firmware" accept=".bin" required>
+            </div>
+            <button type="submit" class="btn">Upload & Update</button>
+        </form>
+        <div id="progress-container">
+            <h3>Uploading firmware...</h3>
+            <div id="progress-bar">
+                <div id="progress" style="width: 0%">0%</div>
+            </div>
+            <p id="status" class="info">Starting update...</p>
+        </div>
+    </div>
+</body>
+
+</html>

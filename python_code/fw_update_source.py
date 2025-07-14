@@ -34,6 +34,13 @@ UPDATE_FILE = 301
 UPDATE_SIZE_REG = 302
 CHUNK_SIZE = 96
 MAX_RETRIES = 3
+# Add a constant for expected errors during reboot
+EXPECTED_REBOOT_ERRORS = [
+    "No response received after 3 retries",
+    "Modbus Error: [Input/Output]",
+    "Exception response 144",  # Common error during device reboot
+    "Connection reset by peer"
+]
 
 # Serial port settings
 SERIAL_PORT = '/dev/cu.usbmodem58A80421031'  # Update this to match your port
@@ -55,97 +62,22 @@ update_progress = {
     'completed': False  # Flag to prevent progress reset
 }
 
-# HTML template
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html>
-<head>
-    <title>ESP32 Firmware Update</title>
-    <style>
-        body { font-family: Arial, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }
-        h1 { color: #333; }
-        .container { border: 1px solid #ddd; padding: 20px; border-radius: 5px; }
-        .form-group { margin-bottom: 15px; }
-        .btn { background-color: #4CAF50; color: white; padding: 10px 15px; border: none; cursor: pointer; }
-        .btn:hover { background-color: #45a049; }
-        #progress-container { display: none; margin-top: 20px; }
-        #progress-bar { width: 100%; background-color: #f1f1f1; border-radius: 5px; }
-        #progress { height: 30px; background-color: #4CAF50; border-radius: 5px; text-align: center; line-height: 30px; color: white; transition: width 0.5s; }
-        #status { margin-top: 10px; }
-        .info { color: #31708f; }
-        .error { color: #a94442; font-weight: bold; }
-    </style>
-    <script>
-        function startUpdate() {
-            document.getElementById('progress-container').style.display = 'block';
-            document.getElementById('upload-form').style.display = 'none';
-            
-            // Start polling for progress updates
-            updateProgress();
-            return true;
-        }
-        
-        function updateProgress() {
-            fetch('/progress')
-                .then(response => response.json())
-                .then(data => {
-                    // Update progress bar
-                    let progressBar = document.getElementById('progress');
-                    progressBar.style.width = data.percent + '%';
-                    progressBar.innerText = data.percent.toFixed(1) + '%';
-                    
-                    // Update status message
-                    let statusElement = document.getElementById('status');
-                    
-                    if (data.error) {
-                        statusElement.innerHTML = '<span class="error">Error: ' + data.error + '</span>';
-                        statusElement.className = 'error';
-                    } else {
-                        let statusText = data.status;
-                        if (data.bytes_sent > 0) {
-                            statusText += ' - ' + Math.round(data.bytes_sent/1024) + ' KB / ' + 
-                                         Math.round(data.total_bytes/1024) + ' KB';
-                            if (data.speed > 0) {
-                                statusText += ' (' + data.speed.toFixed(2) + ' KB/s)';
-                            }
-                        }
-                        statusElement.innerText = statusText;
-                        statusElement.className = 'info';
-                    }
-                    
-                    // Continue polling if not complete
-                    if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error && !data.completed) {
-                        setTimeout(updateProgress, 500);
-                    }
-                })
-                .catch(error => {
-                    console.error('Error fetching progress:', error);
-                    setTimeout(updateProgress, 1000);
-                });
-        }
-    </script>
-</head>
-<body>
-    <h1>ESP32 Firmware Update</h1>
-    <div class="container">
-        <form id="upload-form" method="POST" action="/update" enctype="multipart/form-data" onsubmit="return startUpdate();">
-            <div class="form-group">
-                <label for="firmware">Select Firmware File (.bin):</label>
-                <input type="file" id="firmware" name="firmware" accept=".bin" required>
-            </div>
-            <button type="submit" class="btn">Upload & Update</button>
-        </form>
-        <div id="progress-container">
-            <h3>Uploading firmware...</h3>
-            <div id="progress-bar">
-                <div id="progress" style="width: 0%">0%</div>
-            </div>
-            <p id="status" class="info">Starting update...</p>
-        </div>
-    </div>
-</body>
-</html>
-"""
+# Read HTML template from file
+try:
+    with open('templates/index.html', 'r') as f:
+        HTML_TEMPLATE = f.read()
+except FileNotFoundError:
+    # Provide a path to the templates directory based on the script's location
+    import os
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    template_path = os.path.join(script_dir, 'templates', 'index.html')
+    
+    try:
+        with open(template_path, 'r') as f:
+            HTML_TEMPLATE = f.read()
+    except FileNotFoundError:
+        logging.error(f"Template file not found at {template_path}")
+        HTML_TEMPLATE = "<html><body><h1>Error: Template file not found</h1></body></html>"
 
 # Add a global dedicated serial connection
 _dedicated_serial = None
@@ -356,14 +288,22 @@ def send_direct_serial_request(client, request_data, slave_id):
         # Check for error response
         if len(response) >= 2 and (response[1] & 0x80):
             error_code = response[2] if len(response) >= 3 else "unknown"
-            logging.error(f"Modbus error response: {error_code}")
+            # Don't log as error if we're at 100% - likely device is rebooting
+            if update_progress.get('percent', 0) >= 99.9:
+                logging.info(f"Modbus exception received (code: {error_code}), expected as device may be rebooting")
+            else:
+                logging.error(f"Modbus error response: {error_code}")
             return False
             
         # Return success if we got a response
         return len(response) > 0
         
     except Exception as e:
-        logging.error(f"Direct serial request failed: {e}")
+        # Don't log as error if we're at 100% - likely device is rebooting
+        if update_progress.get('percent', 0) >= 99.9:
+            logging.info(f"Communication error (expected as device may be rebooting): {e}")
+        else:
+            logging.error(f"Direct serial request failed: {e}")
         return False
 
 class DummyModbusResponse:
@@ -388,9 +328,27 @@ def set_firmware_size(client, firmware_size):
     size_low = firmware_size & 0xFFFF
     size_high = (firmware_size >> 16) & 0xFFFF
     reg_kwargs = {SLAVE_PARAM: SLAVE_ID}
-    # Write low word first, then high word
-    client.write_register(address=UPDATE_SIZE_REG, value=size_low, **reg_kwargs)
-    client.write_register(address=UPDATE_SIZE_REG + 1, value=size_high, **reg_kwargs)
+    
+    # Try multiple times for reliability
+    for attempt in range(3):
+        try:
+            # Write low word first, then high word
+            result_low = client.write_register(address=UPDATE_SIZE_REG, value=size_low, **reg_kwargs)
+            result_high = client.write_register(address=UPDATE_SIZE_REG + 1, value=size_high, **reg_kwargs)
+            
+            if not result_low.isError() and not result_high.isError():
+                logging.info(f"Successfully set firmware size: {firmware_size} bytes")
+                return True
+            else:
+                logging.warning(f"Attempt {attempt+1}: Failed to set firmware size")
+                time.sleep(0.1)
+        except Exception as e:
+            logging.warning(f"Attempt {attempt+1}: Error setting firmware size: {e}")
+            time.sleep(0.1)
+    
+    # If we reach here, all attempts failed
+    logging.error("Failed to set firmware size after multiple attempts")
+    return False
 
 @app.route('/update', methods=['POST'])
 def update():
@@ -435,9 +393,13 @@ def update():
         
         # Connect to device for initial setup
         client = connect_modbus()
+        
         # Set firmware size on ESP32 before enabling update mode
+        update_progress['status'] = 'Setting firmware size'
         set_firmware_size(client, firmware_size)
+        
         # Enable update mode
+        update_progress['status'] = 'Enabling update mode'
         coil_kwargs = {SLAVE_PARAM: SLAVE_ID}
         result = client.write_coil(address=UPDATE_ENABLE, value=True, **coil_kwargs)
         if result.isError():
@@ -450,6 +412,7 @@ def update():
         client = None
         
         # Open dedicated serial connection for file transfers
+        update_progress['status'] = 'Establishing connection'
         if get_dedicated_serial() is None:
             return 'Failed to establish dedicated serial connection', 500
         
@@ -459,6 +422,7 @@ def update():
         
         # Update progress info
         update_progress['total_chunks'] = total_chunks
+        update_progress['status'] = 'Transferring firmware'
         
         chunks_sent = 0
         success = False
@@ -471,6 +435,7 @@ def update():
                 
             if retry > 0:
                 logging.warning(f"Retry {retry}/{MAX_RETRIES}")
+                update_progress['status'] = f'Retrying transfer (attempt {retry+1})'
                 time.sleep(1)
             
             success = True
@@ -548,7 +513,11 @@ def update():
                     if result.isError():
                         error_code = getattr(result, 'exception_code', None)
                         error_msg = f"Error code: {error_code}" if error_code else "Unknown error"
-                        logging.warning(f"Register write failed: {error_msg}, trying file record approach")
+                        # Don't log as warning if we're near completion (expected behavior)
+                        if percent >= 99.9:
+                            logging.info(f"Register write response (expected as device may be rebooting): {error_msg}, trying file record approach")
+                        else:
+                            logging.warning(f"Register write failed: {error_msg}, trying file record approach")
                         raise Exception("Register write failed, trying file record")
                 except Exception:
                     # If any part of the register write fails, use file record approach
@@ -569,11 +538,21 @@ def update():
                     is_error = True
                 
                 if is_error:
-                    logging.error(f"Failed to write chunk {chunks_sent}/{total_chunks}")
-                    update_progress['status'] = 'Failed'
-                    update_progress['error'] = f"Failed to write chunk {chunks_sent}"
-                    success = False
-                    break
+                    # Special handling for the last chunk (device might be rebooting)
+                    is_last_chunk = (offset + CHUNK_SIZE >= firmware_size)
+                    
+                    if is_last_chunk and percent >= 99.9:
+                        logging.info(f"Last chunk response indicates device may be rebooting (expected)")
+                        update_progress['completed'] = True
+                        update_progress['percent'] = 100
+                        success = True
+                        break
+                    else:
+                        logging.error(f"Failed to write chunk {chunks_sent}/{total_chunks}")
+                        update_progress['status'] = 'Failed'
+                        update_progress['error'] = f"Failed to write chunk {chunks_sent}"
+                        success = False
+                        break
                 
                 # Check if we're on the last chunk
                 is_last_chunk = (offset + CHUNK_SIZE >= firmware_size)
@@ -593,6 +572,7 @@ def update():
         # After the update loop completes successfully
         if success:
             logging.info("Firmware update successful")
+            update_progress['status'] = 'Firmware update successful, waiting for device to reboot'
             
             # Complete update - check if client exists first
             if client is None:
@@ -600,7 +580,7 @@ def update():
                     client = connect_modbus()
                 except Exception as e:
                     # It's okay if we can't connect - the device might be rebooting
-                    logging.info(f"Could not reconnect to device, likely rebooting: {e}")
+                    logging.info(f"Could not reconnect to device, likely rebooting (expected behavior): {e}")
                     client = None
             
             # Try to disable update mode, but don't fail if it doesn't work
@@ -610,7 +590,14 @@ def update():
                     client.write_coil(address=UPDATE_ENABLE, value=False, slave=SLAVE_ID)
                     client.close()
                 except Exception as e:
-                    logging.info(f"Could not disable update mode, device likely rebooting: {e}")
+                    # Check if this is an expected error during reboot
+                    error_str = str(e)
+                    expected_reboot = any(expected_error in error_str for expected_error in EXPECTED_REBOOT_ERRORS)
+                    
+                    if expected_reboot:
+                        logging.info(f"Could not disable update mode, device likely rebooting (expected behavior)")
+                    else:
+                        logging.warning(f"Could not disable update mode: {e}")
                 finally:
                     client = None
             
@@ -664,6 +651,7 @@ def update():
         
         # Calculate duration even for failed updates
         duration_second = time.time() - start_time
+        duration_minutes = duration_second / 60
         
         # Ensure device is reset
         if client:
