@@ -159,7 +159,7 @@ def scan_modbus_addresses(start=1, end=5):
                 pass
                 
             # Add a small delay between scans to avoid flooding the bus
-            time.sleep(0.05)
+            time.sleep(0.01)
         
         logging.info(f"Modbus scan complete. Found {len(responsive_addresses)} devices: {responsive_addresses}")
         
@@ -631,7 +631,7 @@ def update_single_device(firmware_data, slave_id, start_time, client=None):
                         error_code = getattr(result, 'exception_code', None)
                         error_msg = f"Error code: {error_code}" if error_code else "Unknown error"
                         # Don't log as warning if we're near completion (expected behavior)
-                        if percent >= 99.9:
+                        if device_percent >= 99.9:
                             logging.info(f"Register write response for device {slave_id} (expected as device may be rebooting): {error_msg}, trying file record approach")
                         else:
                             logging.warning(f"Register write failed for device {slave_id}: {error_msg}, trying file record approach")
@@ -658,7 +658,7 @@ def update_single_device(firmware_data, slave_id, start_time, client=None):
                     # Special handling for the last chunk (device might be rebooting)
                     is_last_chunk = (offset + CHUNK_SIZE >= firmware_size)
                     
-                    if is_last_chunk and percent >= 99.9:
+                    if is_last_chunk and device_percent >= 99.9:
                         logging.info(f"Last chunk response for device {slave_id} indicates device may be rebooting (expected)")
                         update_progress['completed'] = True
                         update_progress['percent'] = 100
