@@ -471,10 +471,9 @@ def set_firmware_size(client, firmware_size, slave_id):
     logging.error(f"Failed to set firmware size after multiple attempts for device {slave_id}")
     return False
 
-def update_single_device(firmware_data, slave_id, start_time):
+def update_single_device(firmware_data, slave_id, start_time, client=None):
     """Update a single device with the firmware data"""
     global update_progress
-    client = None
     firmware_size = len(firmware_data)
     
     # Update progress tracking for this device
@@ -489,14 +488,26 @@ def update_single_device(firmware_data, slave_id, start_time):
     
     # Update device-specific status
     update_progress['devices_status'][slave_id] = {
-        'status': 'In progress',
+        'status': 'Connecting',
         'percent': 0,
+        'bytes_sent': 0,
+        'total_bytes': firmware_size,
         'error': None
     }
     
+    # Calculate overall progress based on all devices
+    calculate_overall_progress()
+    
+    # Update overall status message but keep individual devices' progress
+    update_progress['status'] = f'Starting update for device {slave_id}'
+    
     try:
-        # Connect to device for initial setup
-        client = connect_modbus()
+        # Use provided client or connect if none provided
+        if client is None:
+            client = connect_modbus()
+            new_client = True
+        else:
+            new_client = False
         
         # Set firmware size on device before enabling update mode
         update_progress['status'] = f'Setting firmware size for device {slave_id}'
@@ -510,21 +521,12 @@ def update_single_device(firmware_data, slave_id, start_time):
             error_msg = f'Failed to enable update mode for device {slave_id}'
             update_progress['devices_status'][slave_id]['status'] = 'Failed'
             update_progress['devices_status'][slave_id]['error'] = error_msg
-            return False, error_msg
+            return False, error_msg, client
         
         logging.info(f"Update mode enabled for device {slave_id}")
         
-        # Close the ModbusClient to free the port for our dedicated connection
-        client.close()
-        client = None
-        
-        # Open dedicated serial connection for file transfers
-        update_progress['status'] = f'Establishing connection for device {slave_id}'
-        if get_dedicated_serial() is None:
-            error_msg = f'Failed to establish dedicated serial connection for device {slave_id}'
-            update_progress['devices_status'][slave_id]['status'] = 'Failed'
-            update_progress['devices_status'][slave_id]['error'] = error_msg
-            return False, error_msg
+        # Update device status
+        update_progress['devices_status'][slave_id]['status'] = 'Updating'
         
         # Process firmware in chunks
         total_chunks = (firmware_size + CHUNK_SIZE - 1) // CHUNK_SIZE
@@ -595,16 +597,17 @@ def update_single_device(firmware_data, slave_id, start_time):
                 update_progress['bytes_sent'] = bytes_sent
                 
                 # Calculate percentage - cap at 100%
-                percent = min(100, (bytes_sent / firmware_size) * 100)
-                update_progress['percent'] = percent
-                update_progress['devices_status'][slave_id]['percent'] = percent
+                device_percent = min(100, (bytes_sent / firmware_size) * 100)
+                update_progress['percent'] = device_percent
+                update_progress['devices_status'][slave_id]['percent'] = device_percent
+                update_progress['devices_status'][slave_id]['bytes_sent'] = bytes_sent
                 
                 # Calculate speed
                 elapsed = time.time() - start_time
                 update_progress['speed'] = bytes_sent / elapsed / 1024 if elapsed > 0 else 0
                 
                 # Mark as completed if we're at 100%
-                if percent >= 100:
+                if device_percent >= 100:
                     update_progress['completed'] = True
                 
                 # Log progress for every 10th chunk or first/last chunk
@@ -696,35 +699,22 @@ def update_single_device(firmware_data, slave_id, start_time):
             update_progress['status'] = f'Firmware update successful for device {slave_id}, waiting for device to reboot'
             update_progress['devices_status'][slave_id]['status'] = 'Complete'
             
-            # Complete update - check if client exists first
-            if client is None:
-                try:
-                    client = connect_modbus()
-                except Exception as e:
-                    # It's okay if we can't connect - the device might be rebooting
-                    logging.info(f"Could not reconnect to device {slave_id}, likely rebooting (expected behavior): {e}")
-                    client = None
-            
             # Try to disable update mode, but don't fail if it doesn't work
             # (device might be rebooting)
-            if client:
-                try:
-                    coil_kwargs = {SLAVE_PARAM: slave_id}
-                    client.write_coil(address=UPDATE_ENABLE, value=False, **coil_kwargs)
-                    client.close()
-                except Exception as e:
-                    # Check if this is an expected error during reboot
-                    error_str = str(e)
-                    expected_reboot = any(expected_error in error_str for expected_error in EXPECTED_REBOOT_ERRORS)
-                    
-                    if expected_reboot:
-                        logging.info(f"Could not disable update mode for device {slave_id}, device likely rebooting (expected behavior)")
-                    else:
-                        logging.warning(f"Could not disable update mode for device {slave_id}: {e}")
-                finally:
-                    client = None
+            try:
+                coil_kwargs = {SLAVE_PARAM: slave_id}
+                client.write_coil(address=UPDATE_ENABLE, value=False, **coil_kwargs)
+            except Exception as e:
+                # Check if this is an expected error during reboot
+                error_str = str(e)
+                expected_reboot = any(expected_error in error_str for expected_error in EXPECTED_REBOOT_ERRORS)
+                
+                if expected_reboot:
+                    logging.info(f"Could not disable update mode for device {slave_id}, device likely rebooting (expected behavior)")
+                else:
+                    logging.warning(f"Could not disable update mode for device {slave_id}: {e}")
             
-            return True, None
+            return True, None, client
             
     except Exception as e:
         error_msg = f"Update failed for device {slave_id}: {str(e)}"
@@ -741,13 +731,36 @@ def update_single_device(firmware_data, slave_id, start_time):
             try:
                 coil_kwargs = {SLAVE_PARAM: slave_id}
                 client.write_coil(address=UPDATE_ENABLE, value=False, **coil_kwargs)
-                client.close()
             except:
                 pass
         
-        close_dedicated_serial()
-        
-        return False, error_msg
+        return False, error_msg, client
+
+def calculate_overall_progress():
+    """Calculate the overall progress based on all devices"""
+    global update_progress
+    
+    # If there are no devices, set to 0
+    if not update_progress['devices_total']:
+        update_progress['percent'] = 0
+        return
+    
+    # Calculate overall progress as weighted average of all devices
+    total_percent = 0
+    completed_devices = 0
+    
+    for device_id, device_status in update_progress['devices_status'].items():
+        # Count completed devices
+        if device_status['status'] == 'Complete':
+            completed_devices += 1
+            total_percent += 100
+        else:
+            total_percent += device_status.get('percent', 0)
+    
+    # Update overall progress and completed count
+    update_progress['percent'] = total_percent / update_progress['devices_total']
+    update_progress['devices_completed'] = completed_devices
+    update_progress['completed'] = (completed_devices == update_progress['devices_total'])
 
 @app.route('/update', methods=['POST'])
 def update():
@@ -772,11 +785,13 @@ def update():
         'devices_status': {}
     }
     
-    # Initialize device status tracking
+    # Initialize device status tracking with more complete info
     for device_id in detected_devices:
         update_progress['devices_status'][device_id] = {
             'status': 'Pending',
             'percent': 0,
+            'bytes_sent': 0,
+            'total_bytes': 0,
             'error': None
         }
     
@@ -804,9 +819,17 @@ def update():
         
         logging.info(f"Starting sequential updates for {len(detected_devices)} devices: {detected_devices}")
         
+        # Create a single client to use for all devices
+        try:
+            client = connect_modbus()
+            logging.info("Connected to Modbus bus for sequential device updates")
+        except Exception as e:
+            logging.error(f"Failed to connect to Modbus bus: {e}")
+            return f'Failed to connect to Modbus bus: {e}', 500
+        
         results = []
         
-        # Update each device sequentially
+        # Update each device sequentially using the same client
         for i, device_id in enumerate(detected_devices):
             logging.info(f"Starting update for device {device_id} ({i+1}/{len(detected_devices)})")
             
@@ -814,12 +837,9 @@ def update():
             update_progress['current_device'] = device_id
             update_progress['status'] = f'Starting update for device {device_id} ({i+1}/{len(detected_devices)})'
             
-            # Ensure any previous connections are fully closed
-            close_dedicated_serial()
-            
-            # Add a significant delay between device updates to ensure resources are released
-            logging.info(f"Waiting for resources to be available before updating device {device_id}...")
-            time.sleep(5)
+            # Short delay between device updates (just enough to stabilize communication)
+            if i > 0:
+                time.sleep(1)
             
             # Try updating the device with retries
             max_device_retries = 3
@@ -829,16 +849,24 @@ def update():
             for device_retry in range(max_device_retries):
                 if device_retry > 0:
                     logging.info(f"Retrying device {device_id} update (attempt {device_retry+1}/{max_device_retries})")
-                    time.sleep(5)  # Extra delay between retries
+                    time.sleep(1)  # Short delay between retries
                     
-                # Update this specific device
-                success, error = update_single_device(firmware_data, device_id, start_time)
-                # success, error = True, None  # Simulate success for now
+                # Update this specific device, passing the existing client
+                success, error, client = update_single_device(firmware_data, device_id, start_time, client)
                 device_error = error
                 
                 if success:
                     device_success = True
                     break
+                elif client is None:
+                    # If client was closed due to error, create a new one
+                    try:
+                        client = connect_modbus()
+                        logging.info("Reconnected to Modbus bus after error")
+                    except Exception as e:
+                        logging.error(f"Failed to reconnect to Modbus bus: {e}")
+                        device_error = f"Failed to reconnect: {e}"
+                        break
             
             if device_success:
                 logging.info(f"Successfully updated device {device_id}")
@@ -847,13 +875,13 @@ def update():
             else:
                 logging.error(f"Failed to update device {device_id} after {max_device_retries} attempts: {device_error}")
                 results.append(f"Device {device_id}: Failed - {device_error}")
-            
-            # Close any open connections between device updates
-            close_dedicated_serial()
-            
-            # Add a longer delay between device updates
-            logging.info(f"Waiting for resources to be released before next device update...")
-            time.sleep(8)
+        
+        # Close the client after all devices are updated
+        if client:
+            try:
+                client.close()
+            except:
+                pass
         
         # Calculate overall statistics
         end_time = time.time()
