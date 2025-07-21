@@ -107,6 +107,11 @@
             font-size: 0.9em;
         }
 
+        .current-device {
+            border: 2px solid #4CAF50;
+            background-color: #f0fff0;
+        }
+
         .scan-container {
             margin-bottom: 20px;
             padding: 10px;
@@ -136,6 +141,11 @@
         function startUpdate() {
             document.getElementById('progress-container').style.display = 'block';
             document.getElementById('upload-form').style.display = 'none';
+            // Don't hide the device list, just update the status
+            document.querySelectorAll('.device-status').forEach(element => {
+                element.innerText = 'Waiting...';
+                element.className = 'device-status info';
+            });
 
             // Start polling for progress updates
             updateProgress();
@@ -159,19 +169,25 @@
                         statusElement.className = 'error';
                     } else {
                         let statusText = data.status;
-                        if (data.bytes_sent > 0) {
-                            statusText += ' - ' + Math.round(data.bytes_sent / 1024) + ' KB / ' +
-                                Math.round(data.total_bytes / 1024) + ' KB';
-                            if (data.speed > 0) {
-                                statusText += ' (' + data.speed.toFixed(2) + ' KB/s)';
-                            }
+                        if (data.current_device) {
+                            statusText += ` (Device ${data.current_device})`;
+                        }
+                        if (data.devices_completed > 0) {
+                            statusText += ` - ${data.devices_completed}/${data.devices_total} devices completed`;
                         }
                         statusElement.innerText = statusText;
                         statusElement.className = 'info';
                     }
 
+                    // Reset current-device highlight
+                    document.querySelectorAll('.device-item').forEach(item => {
+                        item.classList.remove('current-device');
+                    });
+
                     // Update individual device progress bars
                     if (data.devices_status) {
+                        let currentDeviceId = data.current_device;
+                        
                         for (let deviceId in data.devices_status) {
                             let deviceStatus = data.devices_status[deviceId];
                             let deviceElement = document.getElementById('device-' + deviceId);
@@ -180,12 +196,24 @@
                                 let progressFill = deviceElement.querySelector('.progress-fill');
                                 let deviceStatusText = deviceElement.querySelector('.device-status');
                                 
+                                // Highlight current device
+                                if (deviceId == currentDeviceId) {
+                                    deviceElement.classList.add('current-device');
+                                }
+                                
                                 if (progressFill) {
                                     progressFill.style.width = deviceStatus.percent + '%';
                                 }
                                 
                                 if (deviceStatusText) {
                                     let statusText = deviceStatus.status;
+                                    
+                                    // Add more details if we have byte information
+                                    if (deviceStatus.bytes_sent > 0 && deviceStatus.total_bytes > 0) {
+                                        statusText += ' - ' + Math.round(deviceStatus.bytes_sent / 1024) + ' KB / ' +
+                                            Math.round(deviceStatus.total_bytes / 1024) + ' KB';
+                                    }
+                                    
                                     if (deviceStatus.error) {
                                         statusText += ': ' + deviceStatus.error;
                                         deviceStatusText.className = 'device-status error';
@@ -198,9 +226,13 @@
                         }
                     }
 
-                    // Continue polling if not complete
-                    if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error && !data.completed) {
+                    // Continue polling until all devices are complete
+                    const allComplete = data.devices_completed === data.devices_total;
+                    if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error && !allComplete) {
                         setTimeout(updateProgress, 500);
+                    } else if (allComplete) {
+                        // If all devices are done, update the overall status
+                        statusElement.innerText = `Complete! ${data.devices_completed}/${data.devices_total} devices updated successfully.`;
                     }
                 })
                 .catch(error => {
@@ -293,7 +325,7 @@
             <button id="submit-button" type="submit" class="btn" disabled>Upload & Update All Detected Devices</button>
         </form>
         <div id="progress-container">
-            <h3>Uploading firmware...</h3>
+            <h3>Overall Firmware Update Progress</h3>
             <div id="progress-bar">
                 <div id="progress" style="width: 0%">0%</div>
             </div>
