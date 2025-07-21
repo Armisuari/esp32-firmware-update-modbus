@@ -37,6 +37,11 @@
             background-color: #45a049;
         }
 
+        .btn:disabled {
+            background-color: #cccccc;
+            cursor: not-allowed;
+        }
+
         #progress-container {
             display: none;
             margin-top: 20px;
@@ -70,8 +75,64 @@
             color: #a94442;
             font-weight: bold;
         }
+
+        #device-list {
+            margin-top: 20px;
+        }
+
+        .device-item {
+            padding: 8px;
+            margin-bottom: 5px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+        }
+
+        .device-item .progress-bar {
+            height: 10px;
+            background-color: #f1f1f1;
+            border-radius: 5px;
+            margin-top: 5px;
+        }
+
+        .device-item .progress-fill {
+            height: 10px;
+            background-color: #4CAF50;
+            border-radius: 5px;
+            width: 0%;
+            transition: width 0.5s;
+        }
+
+        .device-status {
+            margin-top: 5px;
+            font-size: 0.9em;
+        }
+
+        .scan-container {
+            margin-bottom: 20px;
+            padding: 10px;
+            background-color: #f8f9fa;
+            border-radius: 5px;
+        }
+
+        .loading {
+            display: inline-block;
+            width: 20px;
+            height: 20px;
+            border: 3px solid rgba(0, 0, 0, 0.3);
+            border-radius: 50%;
+            border-top-color: #4CAF50;
+            animation: spin 1s ease-in-out infinite;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
     </style>
     <script>
+        let detectedDevices = [];
+
         function startUpdate() {
             document.getElementById('progress-container').style.display = 'block';
             document.getElementById('upload-form').style.display = 'none';
@@ -85,7 +146,7 @@
             fetch('/progress')
                 .then(response => response.json())
                 .then(data => {
-                    // Update progress bar
+                    // Update overall progress bar
                     let progressBar = document.getElementById('progress');
                     progressBar.style.width = data.percent + '%';
                     progressBar.innerText = data.percent.toFixed(1) + '%';
@@ -109,6 +170,34 @@
                         statusElement.className = 'info';
                     }
 
+                    // Update individual device progress bars
+                    if (data.devices_status) {
+                        for (let deviceId in data.devices_status) {
+                            let deviceStatus = data.devices_status[deviceId];
+                            let deviceElement = document.getElementById('device-' + deviceId);
+                            
+                            if (deviceElement) {
+                                let progressFill = deviceElement.querySelector('.progress-fill');
+                                let deviceStatusText = deviceElement.querySelector('.device-status');
+                                
+                                if (progressFill) {
+                                    progressFill.style.width = deviceStatus.percent + '%';
+                                }
+                                
+                                if (deviceStatusText) {
+                                    let statusText = deviceStatus.status;
+                                    if (deviceStatus.error) {
+                                        statusText += ': ' + deviceStatus.error;
+                                        deviceStatusText.className = 'device-status error';
+                                    } else {
+                                        deviceStatusText.className = 'device-status info';
+                                    }
+                                    deviceStatusText.innerText = statusText;
+                                }
+                            }
+                        }
+                    }
+
                     // Continue polling if not complete
                     if (data.status !== 'Complete' && data.status !== 'Failed' && !data.error && !data.completed) {
                         setTimeout(updateProgress, 500);
@@ -119,19 +208,89 @@
                     setTimeout(updateProgress, 1000);
                 });
         }
+
+        function checkScanStatus() {
+            fetch('/scan_status')
+                .then(response => response.json())
+                .then(data => {
+                    let scanStatusElem = document.getElementById('scan-status');
+                    let deviceListElem = document.getElementById('device-list');
+                    let submitButton = document.getElementById('submit-button');
+                    
+                    if (data.status === 'In progress') {
+                        scanStatusElem.innerHTML = `<div class="loading"></div> Scanning Modbus addresses (${data.progress}%)...`;
+                        setTimeout(checkScanStatus, 500);
+                    } else if (data.status === 'Complete') {
+                        detectedDevices = data.devices || [];
+                        scanStatusElem.innerHTML = `Scan complete. Found ${data.count} devices.`;
+                        
+                        // Enable or disable submit button based on devices found
+                        submitButton.disabled = detectedDevices.length === 0;
+                        
+                        // Clear and rebuild device list
+                        deviceListElem.innerHTML = '';
+                        
+                        if (detectedDevices.length === 0) {
+                            deviceListElem.innerHTML = '<div class="error">No devices found. Please check connections and refresh the page to scan again.</div>';
+                        } else {
+                            // Add header
+                            deviceListElem.innerHTML = '<h3>Detected Devices:</h3>';
+                            
+                            // Add each device
+                            detectedDevices.forEach(deviceId => {
+                                let deviceElem = document.createElement('div');
+                                deviceElem.className = 'device-item';
+                                deviceElem.id = 'device-' + deviceId;
+                                deviceElem.innerHTML = `
+                                    <div>Device ID: ${deviceId}</div>
+                                    <div class="progress-bar">
+                                        <div class="progress-fill" style="width: 0%"></div>
+                                    </div>
+                                    <div class="device-status info">Pending</div>
+                                `;
+                                deviceListElem.appendChild(deviceElem);
+                            });
+                        }
+                    } else if (data.status === 'Failed') {
+                        scanStatusElem.innerHTML = `<div class="error">Scan failed: ${data.error || 'Unknown error'}</div>`;
+                    } else {
+                        scanStatusElem.innerHTML = 'Waiting for scan to start...';
+                        setTimeout(checkScanStatus, 500);
+                    }
+                })
+                .catch(error => {
+                    console.error('Error fetching scan status:', error);
+                    setTimeout(checkScanStatus, 1000);
+                });
+        }
+
+        // Start checking scan status when page loads
+        window.onload = function() {
+            checkScanStatus();
+        };
     </script>
 </head>
 
 <body>
     <h1>ESP32 Firmware Update</h1>
     <div class="container">
+        <div class="scan-container">
+            <h3>Device Scanner</h3>
+            <div id="scan-status">
+                <div class="loading"></div> Starting Modbus scan...
+            </div>
+            <div id="device-list">
+                <!-- Detected devices will be listed here -->
+            </div>
+        </div>
+
         <form id="upload-form" method="POST" action="/update" enctype="multipart/form-data"
             onsubmit="return startUpdate();">
             <div class="form-group">
                 <label for="firmware">Select Firmware File (.bin):</label>
                 <input type="file" id="firmware" name="firmware" accept=".bin" required>
             </div>
-            <button type="submit" class="btn">Upload & Update</button>
+            <button id="submit-button" type="submit" class="btn" disabled>Upload & Update All Detected Devices</button>
         </form>
         <div id="progress-container">
             <h3>Uploading firmware...</h3>
