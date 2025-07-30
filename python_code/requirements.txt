@@ -1,4 +1,5 @@
-pymodbus>=3.5.0
+# To clear pip cache before installing, run: pip cache purge
+pymodbus==3.9.2
 colorlog>=6.7.0
 pyserial>=3.5
 flask
