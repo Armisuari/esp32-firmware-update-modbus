@@ -23,7 +23,7 @@ handler.setFormatter(colorlog.ColoredFormatter(
         'INFO': 'green',
         'WARNING': 'yellow',
         'ERROR': 'red',
-        'CRITICAL': 'bold_red',
+        'CRITICAL': 'bold_red', 
     }
 ))
 logger.addHandler(handler)
@@ -44,7 +44,8 @@ EXPECTED_REBOOT_ERRORS = [
 ]
 
 # Serial port settings
-SERIAL_PORT = '/dev/cu.usbmodem58A80421031'  # Update this to match your port
+# SERIAL_PORT = '/dev/cu.usbmodem58A80421031'  # Update this to match your port
+SERIAL_PORT = '/dev/usb_rs485'  # Update this to match your port
 BAUDRATE = 115200
 
 # Flask app
